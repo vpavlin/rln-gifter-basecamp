@@ -164,7 +164,7 @@ Item {
             text: qsTr("Sending on Logos Messaging needs an RLN membership. Give one to someone by sending them a gift link: their Basecamp claims it, and your wallet pays.")
         }
 
-        TabBar {
+        LogosTabBar {
             id: tabs
             Layout.fillWidth: true
             LogosTabButton { text: qsTr("Give") }
@@ -223,7 +223,7 @@ Item {
                                         statusSoon.restart()
                                     })
                                 }
-                                Switch {
+                                LogosSwitch {
                                     visible: root.running
                                     text: qsTr("Pause: refuse every claim for now")
                                     checked: !!(st && st.paused)
@@ -241,12 +241,14 @@ Item {
                                 LogosText { text: qsTr("%1 messages per 10 minutes").arg(st ? st.rate : 100); color: root.cText }
                                 LogosText { text: qsTr("Peer"); color: root.cFaint }
                                 LogosCopyableText { text: serving.peerId || ""; Layout.fillWidth: true }
-                                LogosText { text: qsTr("Advertised"); color: root.cFaint }
+                                LogosText { text: qsTr("Discovery"); color: root.cFaint }
                                 LogosText {
+                                    readonly property bool reached: !!serving.advertised && (serving.advertisedToPeers || 0) > 0
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap
-                                    color: serving.advertised ? root.cText : root.cWarn
-                                    text: serving.advertised ? qsTr("Yes: claimants find it on the network's discovery")
-                                                             : qsTr("Not yet: ") + (serving.advertiseError || qsTr("no discovery peers"))
+                                    color: reached ? root.cText : root.cWarn
+                                    text: reached ? qsTr("Advertised to %1 peers: claimants find your gifter by its name").arg(serving.advertisedToPeers)
+                                        : serving.advertiseError ? qsTr("Not advertised: %1. Claims work through the address in the link.").arg(serving.advertiseError)
+                                        : qsTr("No discovery peers reached yet, so claimants can't look your gifter up. Claims work through the address in the link, which changes when Basecamp restarts: send a fresh link if one fails.")
                                 }
                             }
                             // Reachability: a claimant dials the gifter directly.

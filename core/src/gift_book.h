@@ -56,6 +56,10 @@ private:
     json gifts_ = json::array();
 };
 
+// The registry Delivery's logos.test preset uses (devnet-0.4-relay). A link for it leaves r and c out.
+constexpr const char* kDefaultRegistry = "logos:testnet:e72240617cdefc92c4f7ec302bbc0127e74ea426ec5680fcea4ba3058071c834";
+constexpr const char* kDefaultConfig = "GZFUHLEcsGeQFXHeKJGGGWXU1meq385vXGYqnQttW26P";
+
 // The link a gift travels as. Everything the recipient's rln_module needs to ask this gifter.
 struct GiftLink {
     std::string registry;   // CAIP-10 registry id (rln_module)

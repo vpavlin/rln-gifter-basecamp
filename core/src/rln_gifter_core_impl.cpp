@@ -284,7 +284,11 @@ static void serveLoop(State d) {
         }
         d->serving["state"] = "serving";
         d->serving.erase("error");
+        // "advertised" only says the record was placed; advertisedToPeers says how many DHT peers took
+        // it (0 = nobody can find it yet; the allocator places it again once peers appear).
         d->serving["advertised"] = v.value("advertised", false);
+        d->serving["advertisedToPeers"] = v.value("advertisedToPeers", 0);
+        d->serving["advertisePending"] = v.value("advertisePending", false);
         if (v.contains("advertiseError")) d->serving["advertiseError"] = v["advertiseError"]; else d->serving.erase("advertiseError");
         d->serving["sinceMs"] = nowMs();
         return true;

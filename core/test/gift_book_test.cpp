@@ -109,13 +109,21 @@ int main(int argc, char** argv) {
         CHECK(GiftLink::decode(s, d, why) && d.registry == l.registry && d.config == l.config && d.authType == l.authType && d.peer == l.peer &&
                   d.addr == l.addr && d.code == l.code && d.rate == 100, "a link round-trips");
         CHECK(GiftLink::decode("Here you go: " + s + ". See you!", d, why) && d.code == l.code, "a link inside a chat message is found");
+        CHECK(s.find("&r=") == std::string::npos && s.find("&rate=") == std::string::npos, "the default registry and rate are left out");
+        std::printf("     link: %zu characters\n", s.size());
+        GiftLink other_reg = l;
+        other_reg.registry = "logos:local:00";
+        other_reg.config = "Abc";
+        other_reg.rate = 300;
+        CHECK(GiftLink::decode(other_reg.encode(), d, why) && d.registry == "logos:local:00" && d.config == "Abc" && d.rate == 300,
+              "another registry and rate travel in the link");
         CHECK(!GiftLink::decode("https://example.com", d, why), "a non-link is refused");
         GiftLink nohint = l;
         nohint.peer.clear();
         nohint.addr.clear();
         CHECK(GiftLink::decode(nohint.encode(), d, why) && d.peer.empty() && d.authType == "gift-k3j9x2", "a link without an address hint is fine");
         std::string other = s;
-        other.replace(other.find("&t=gift-") + 3, 5, "peer-");
+        other.replace(other.find("t=gift-") + 2, 5, "peer-");
         CHECK(!GiftLink::decode(other, d, why) && why == "the link names no gifter", "a link must name a gift-* auth type");
         std::string broken = s;
         broken.replace(broken.find("&k=") + 3, 4, "zzzz");

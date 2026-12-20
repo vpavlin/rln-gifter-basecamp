@@ -32,7 +32,7 @@ It is a Basecamp app in two modules:
 A gift link looks like this:
 
 ```
-logos-rln-gift:1?r=<registry>&c=<registry config>&t=gift-<id>&k=<code>&rate=100[&p=<peer>&a=<multiaddr>]
+logos-rln-gift:1?t=gift-<id>&k=<code>[&rate=<n>][&r=<registry>&c=<registry config>][&p=<peer>&a=<multiaddr>]
 ```
 
 ## What a code proves, and what it doesn't

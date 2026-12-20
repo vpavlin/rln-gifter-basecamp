@@ -208,10 +208,12 @@ void GiftBook::noteGrant(const std::string& nullifier, const json& info) {
             if (c.value("nullifier", std::string()) == nullifier) { c["grant"] = info; save(); return; }
 }
 
-// logos-rln-gift:1?r=<registry>&c=<config>&t=<auth type>&k=<code>&rate=<n>[&p=<peer>&a=<multiaddr>]
+// logos-rln-gift:1?t=<auth type>&k=<code>[&rate=<n>][&r=<registry>&c=<config>][&p=<peer>&a=<multiaddr>]
+// Short on purpose (it goes in a chat message and a QR code): the default registry and rate are left out.
 std::string GiftLink::encode() const {
-    std::string s = "logos-rln-gift:1?r=" + urlEncode(registry) + "&c=" + urlEncode(config) + "&t=" + urlEncode(authType) +
-                    "&k=" + code + "&rate=" + std::to_string(rate);
+    std::string s = "logos-rln-gift:1?t=" + urlEncode(authType) + "&k=" + code;
+    if (rate != 100) s += "&rate=" + std::to_string(rate);
+    if (registry != kDefaultRegistry || config != kDefaultConfig) s += "&r=" + urlEncode(registry) + "&c=" + urlEncode(config);
     if (!peer.empty() && !addr.empty()) s += "&p=" + urlEncode(peer) + "&a=" + urlEncode(addr);
     return s;
 }
@@ -226,6 +228,8 @@ bool GiftLink::decode(const std::string& in, GiftLink& o, std::string& why) {
     if (end != std::string::npos) s = s.substr(0, end);
     while (!s.empty() && (s.back() == '.' || s.back() == ',' || s.back() == ')')) s.pop_back();
     o = GiftLink{};
+    o.registry = kDefaultRegistry;
+    o.config = kDefaultConfig;
     size_t i = 0;
     while (i <= s.size()) {
         size_t amp = s.find('&', i);
