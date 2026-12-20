@@ -15,5 +15,5 @@ fi
 mkdir -p shots; rm -f shots/*.png
 export QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_QUICK_CONTROLS_STYLE=Basic
 export QML2_IMPORT_PATH="$QDECL/lib/qt-6/qml:$DSQML" QML_IMPORT_PATH="$QDECL/lib/qt-6/qml:$DSQML"
-export LD_LIBRARY_PATH="$QB/lib:$QDECL/lib" CTL="$HERE/ctlshim.sh"
+export LD_LIBRARY_PATH="$QB/lib:$QDECL/lib" CTL="${MOCK:+$HERE/mockctl.sh}"; CTL="${CTL:-$HERE/ctlshim.sh}"
 ./harness "$HERE/../qml/Main.qml" "$HERE/shots" "$1"
