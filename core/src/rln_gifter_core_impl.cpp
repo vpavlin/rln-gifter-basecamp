@@ -796,8 +796,10 @@ std::string RlnGifterCoreImpl::tokenImport(const std::string& link) {
     return d->tokens->importLink(link).dump();
 }
 
-std::string RlnGifterCoreImpl::tokenSwapPrepare(const std::string& idOrIndex) {
+std::string RlnGifterCoreImpl::tokenSwapPrepare(const std::string& idOrIndex, const std::string& mintInfoJson) {
     State d = this->d->s;
     open(d, instancePersistencePath());
-    return d->tokens->swapPrepare(idOrIndex).dump();
+    json info = json::parse(mintInfoJson.empty() ? "null" : mintInfoJson, nullptr, false);
+    if (info.is_string()) info = json::parse(info.get<std::string>(), nullptr, false);
+    return d->tokens->swapPrepare(idOrIndex, info).dump();
 }

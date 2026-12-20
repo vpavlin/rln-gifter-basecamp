@@ -683,8 +683,12 @@ json TokenWallet::list() const {
         const json& t = st_["tokens"][i];
         const json& k = t["keyset"];
         std::string phase = now < k.value("claimUntilMs", (int64_t)0) ? "claimable" : now < k.value("refundUntilMs", (int64_t)0) ? "refundable" : "expired";
-        out.push_back({{"index", i}, {"id", t["id"]}, {"mint", t["mint"]}, {"keyset", k.value("id", std::string())}, {"state", t["state"]},
-                       {"phase", phase}, {"claimUntilMs", k["claimUntilMs"]}, {"refundUntilMs", k["refundUntilMs"]}, {"price", k["price"]}});
+        json e = {{"index", i}, {"id", t.value("id", std::string())}, {"mint", t.value("mint", std::string())}, {"keyset", k.value("id", std::string())},
+                  {"state", t.value("state", std::string())}, {"phase", phase}, {"claimUntilMs", k.value("claimUntilMs", (int64_t)0)},
+                  {"refundUntilMs", k.value("refundUntilMs", (int64_t)0)}};
+        if (k.contains("price")) e["price"] = k["price"];
+        if (t.value("imported", false) && !k.contains("K")) e["phase"] = "unknown (imported; its keyset's terms come with a swap)";
+        out.push_back(e);
     }
     return out;
 }
@@ -713,16 +717,20 @@ json TokenWallet::importLink(const std::string& link) {
     return {{"ok", true}, {"id", id}};
 }
 
-json TokenWallet::swapPrepare(const std::string& key) {
+json TokenWallet::swapPrepare(const std::string& key, const json& mintInfo) {
     std::lock_guard<std::recursive_mutex> l(m_);
     const long i = find(key);
     if (i < 0) return {{"error", "no token " + key}};
     const json t = st_["tokens"][(size_t)i];
     if (t.value("state", std::string()) != "held") return {{"error", "this token is " + t.value("state", std::string())}};
-    // An imported token knows only its keyset id; a swap needs the key: take it from a mint info
-    // given before, or refuse.
-    if (!t["keyset"].contains("K")) return {{"error", "an imported token: call tokenPrepare with the mint's info for its keyset and n=1, then mintSwap"}};
-    json info = {{"mint", t["mint"]}, {"keysets", json::array({t["keyset"]})}, {"peer", t["peer"]}, {"addr", t["addr"]},
+    json ks = t["keyset"];
+    // An imported token (a link from someone) knows only its keyset id: the key and terms come from
+    // the mint's info, checked against that id in prepare().
+    if (mintInfo.is_object() && mintInfo.value("mint", std::string()) == t.value("mint", std::string()) && mintInfo.contains("keysets") && mintInfo["keysets"].is_array())
+        for (const auto& k : mintInfo["keysets"])
+            if (k.is_object() && k.value("id", std::string()) == ks.value("id", std::string())) ks = k;
+    if (!ks.contains("K")) return {{"error", "an imported token: give the mint's info (mintInfo) too, so its keyset's key can be checked"}};
+    json info = {{"mint", t["mint"]}, {"keysets", json::array({ks})}, {"peer", t["peer"]}, {"addr", t["addr"]},
                  {"registry", t["registry"]}, {"config", t["config"]}};
     json r = prepare(info, t["keyset"]["id"], 1);
     if (!r.value("ok", false)) return r;

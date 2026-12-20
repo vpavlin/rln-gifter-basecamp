@@ -101,8 +101,9 @@ struct TokenWallet {
     json prepare(const json& mintInfo, const std::string& keysetId, int64_t n);
     // The mint's answer: check every proof against the published key, unblind, keep. -> {"ok", "tokens": [ids]}.
     json finish(const std::string& signedBlob);
-    // A request for a fresh token in place of one held (id or index): {"ok", "request", "link"} for MintBook::swap.
-    json swapPrepare(const std::string& idOrIndex);
+    // A request for a fresh token in place of one held (id or index): {"ok", "request", "link"} for
+    // MintBook::swap. mintInfo (may be null) supplies the keyset's key for an imported token.
+    json swapPrepare(const std::string& idOrIndex, const json& mintInfo);
     json list() const;   // without secrets: id, mint, keyset, state, claim/refund windows
     json exportLink(const std::string& idOrIndex) const;
     json importLink(const std::string& link);

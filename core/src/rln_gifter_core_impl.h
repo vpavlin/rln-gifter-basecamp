@@ -99,8 +99,9 @@ public:
     // Keep a token link received from someone (to swap it, cutting the giver out).
     std::string tokenImport(const std::string& link);
 
-    // A request to swap a held token for a fresh one: {"request", "link"} for mintSwap.
-    std::string tokenSwapPrepare(const std::string& idOrIndex);
+    // A request to swap a held token for a fresh one: {"request", "link"} for mintSwap. mintInfoJson
+    // ("" for a token bought here) gives the keyset's key for a token imported from a link.
+    std::string tokenSwapPrepare(const std::string& idOrIndex, const std::string& mintInfoJson);
 
 private:
     RlnGifterCorePrivate* d;

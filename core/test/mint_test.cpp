@@ -245,7 +245,7 @@ int main(int argc, char** argv) {
 
         // swap: links[2] → a fresh token; the old one is then refused
         {
-            json sp = w.swapPrepare(f["tokens"][2]);
+            json sp = w.swapPrepare(f["tokens"][2], json());
             CHECK(sp.value("ok", false), "a swap request");
             json sw = m.swap(sp["link"], sp["request"]);
             CHECK(sw.value("ok", false), "the mint swaps a valid token");
@@ -257,6 +257,22 @@ int main(int argc, char** argv) {
             const std::string fresh = w.exportLink(sf["tokens"][0])["link"];
             CHECK(fresh != links[2], "the fresh token is a different one");
             links[2] = fresh;
+
+            // A bearer-link recipient cuts the giver out: imports the link and swaps it with the mint's info.
+            TokenWallet r("", rnd, now);
+            const json imp = r.importLink(fresh);
+            CHECK(imp.value("ok", false) && r.list()[0].dump().find("unknown") != std::string::npos, "an imported token lists (its terms unknown)");
+            CHECK(r.swapPrepare(imp["id"], json()).contains("error"), "an imported token can't be swapped without the mint's info");
+            json info = m.info();
+            info["keysets"][0]["price"] = 1;
+            CHECK(r.swapPrepare(imp["id"], info).contains("error"), "nor with a keyset whose terms don't match its id");
+            json rsp = r.swapPrepare(imp["id"], m.info());
+            CHECK(rsp.value("ok", false), "the recipient's swap request");
+            json rsw = m.swap(rsp["link"], rsp["request"]);
+            CHECK(rsw.value("ok", false) && r.finish(rsw["signed"]).value("ok", false), "the recipient swaps it for a token the giver never saw");
+            CHECK(r.list()[0]["state"] == "swapped" && r.list()[1]["state"] == "held" && r.list()[1].contains("price"), "the recipient's wallet: old swapped, new held");
+            CHECK(claim(m, fresh, A2)["reason"] == "this token was swapped for another", "the giver's copy of the link is now refused");
+            links[2] = r.exportLink("1")["link"];
         }
 
         // past the claim period
@@ -273,8 +289,8 @@ int main(int argc, char** argv) {
         CHECK(claim(m, links[1], A2)["ok"] == false, "a refunded token can't be claimed");
         json st = m.status(75'000'000);
         CHECK(st["keysets"][0]["sold"] == 3 && st["keysets"][0]["claimed"] == 1 && st["keysets"][0]["refunded"] == 1 &&
-                  st["keysets"][0]["swapped"] == 1 && st["keysets"][0]["outstanding"] == 1 && st["keysets"][0]["phase"] == "refunding",
-              "accounting: sold 3, claimed 1, refunded 1, swapped 1, outstanding 1");
+                  st["keysets"][0]["swapped"] == 2 && st["keysets"][0]["outstanding"] == 1 && st["keysets"][0]["phase"] == "refunding",
+              "accounting: sold 3, claimed 1, refunded 1, swapped 2, outstanding 1");
         CHECK(st["refundsOwed"].size() == 1 && st["owedTotal"] == "75000000" && st["keysets"][0]["marginPerClaim"] == 5'000'000, "owed refunds and margin");
         CHECK(m.markRefundPaid(rf["refund"]["id"], txh(9)).value("ok", false) && m.status(0)["refundsOwed"].empty(), "an owed refund marked paid");
 
