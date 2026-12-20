@@ -133,7 +133,7 @@ std::string MintBook::sha256Hex(const std::string& bytes) {
 MintBook::MintBook(std::string path, Random random, Clock nowMs) : path_(std::move(path)), random_(std::move(random)), now_(std::move(nowMs)) {
     st_ = readFile(path_, "mint state");
     if (!st_.is_object()) st_ = json::object();
-    for (const char* k : {"keysets", "quotes", "usedTx", "spent", "refunds"})
+    for (const char* k : {"keysets", "quotes", "deposits", "spent", "refunds"})
         if (!st_.contains(k) || !st_[k].is_array()) st_[k] = json::array();
     if (!st_.contains("counters") || !st_["counters"].is_object()) st_["counters"] = json::object();
     st_["v"] = 1;
@@ -159,17 +159,6 @@ void MintBook::bump(const std::string& id, const char* counter, int64_t by) {
     json& c = st_["counters"][id];
     if (!c.is_object()) c = json::object();
     c[counter] = c.value(counter, (int64_t)0) + by;
-}
-
-void MintBook::setPayTo(const std::string& account) {
-    std::lock_guard<std::recursive_mutex> l(m_);
-    st_["payTo"] = account;
-    save();
-}
-
-std::string MintBook::payTo() const {
-    std::lock_guard<std::recursive_mutex> l(m_);
-    return st_.value("payTo", std::string());
 }
 
 json MintBook::createKeyset(const json& o) {
@@ -214,44 +203,10 @@ json MintBook::createKeyset(const json& o) {
 json MintBook::info() const {
     std::lock_guard<std::recursive_mutex> l(m_);
     const int64_t now = now_();
-    json out = {{"mint", authType}, {"payTo", st_.value("payTo", std::string())}, {"keysets", json::array()}};
+    json out = {{"mint", authType}, {"keysets", json::array()}};
     for (const auto& k : st_["keysets"])
         if (now < k.value("refundUntilMs", (int64_t)0)) out["keysets"].push_back(publicKeyset(k));
     return out;
-}
-
-json MintBook::quote(const std::string& keysetId, int64_t n) {
-    std::lock_guard<std::recursive_mutex> l(m_);
-    if (paused) return {{"error", "this mint is paused"}};
-    const json* ks = keyset(keysetId);
-    if (!ks) return {{"error", "no keyset " + keysetId}};
-    if (now_() >= ks->value("claimUntilMs", (int64_t)0)) return {{"error", "this keyset's claim period has ended; it sells nothing more"}};
-    if (n < 1 || n > kMaxN) return {{"error", "n: 1 to 100 tokens"}};
-    if (st_.value("payTo", std::string()).empty()) return {{"error", "the mint has no payment account yet (refresh the wallet)"}};
-    const int64_t now = now_();
-    // The amount carries a small random tag (1..99,999 units), unique among open quotes: the payment
-    // is matched to its quote by its exact amount, so a payment someone sees on chain can't be
-    // redeemed by another buyer's quote.
-    std::set<int64_t> taken;
-    for (const auto& q : st_["quotes"])
-        if (q.value("state", std::string()) == "open" && now < q.value("expiresMs", (int64_t)0)) taken.insert(q.value("tag", (int64_t)0));
-    int64_t tag = 0;
-    for (int tries = 0; tries < 1000 && (tag == 0 || taken.count(tag)); tries++) {
-        unsigned char b[4];
-        random_(b, sizeof b);
-        tag = 1 + (int64_t)((uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24) % 99999;
-    }
-    if (taken.count(tag)) return {{"error", "too many open quotes; try again later"}};
-    json q = {{"quoteId", randomHex(random_, 8)}, {"keyset", keysetId}, {"n", n}, {"tag", tag},
-              {"amount", std::to_string(n * ks->value("price", (int64_t)0) + tag)},
-              {"payTo", st_["payTo"]}, {"createdMs", now}, {"expiresMs", now + kQuoteMs}, {"state", "open"}};
-    st_["quotes"].push_back(q);
-    save();
-    json pub = q;
-    pub.erase("state");
-    pub.erase("createdMs");
-    pub.erase("tag");
-    return {{"ok", true}, {"quote", pub}};
 }
 
 // Signs every blinded point in a request for keyset ks. The request names the mint and keyset.
@@ -282,57 +237,147 @@ json MintBook::signRequest(const json& ks, const std::string& blob, int64_t expe
     return {{"mint", authType}, {"keyset", ks["id"]}, {"ref", req.value("ref", std::string())}, {"sigs", sigs}};
 }
 
-json MintBook::issueCheck(const std::string& quoteId, const std::string& txHash, const std::string& blob) const {
+// ---- payment accounts ---------------------------------------------------------------------------
+// Each quote is paid into a deposit account of its own: a fresh LEZ public account in the mint's
+// wallet, never reused. A LEZ v0.4 account must exist (be admitted) before an ordinary transfer
+// can reach it, so the mint activates each one with a tiny transfer of its own first; the balance
+// it then holds is the quote's baseline. The quote is paid when the balance reaches baseline +
+// amount. No memo and no amount tag are needed, and a payment can't be claimed by another quote.
+
+json MintBook::addDeposit(const std::string& account) {
+    leztx::Id a{};
+    if (!leztx::parseAccount(account, a)) return {{"error", "deposit: a LEZ account id (base58)"}};
     std::lock_guard<std::recursive_mutex> l(m_);
-    const std::string tx = lower(txHash.size() > 2 && txHash[0] == '0' && txHash[1] == 'x' ? txHash.substr(2) : txHash);
-    if (tx.size() != 64 || !std::all_of(tx.begin(), tx.end(), [](unsigned char c) { return std::isxdigit(c); })) return {{"error", "txHash: 64 hex characters"}};
-    for (const auto& u : st_["usedTx"]) if (u == tx) return {{"error", "this payment has already been used for tokens"}};
-    for (const auto& q : st_["quotes"]) {
-        if (q.value("quoteId", std::string()) != quoteId) continue;
-        if (q.value("state", std::string()) != "open") return {{"error", "this quote has already been issued"}};
-        if (now_() >= q.value("expiresMs", (int64_t)0)) return {{"error", "this quote has expired; ask for a new one"}};
-        const json* ks = keyset(q.value("keyset", std::string()));
-        if (!ks) return {{"error", "the quote's keyset is gone"}};
-        json req;
-        if (!unpackBlob(kReq, blob, req)) return {{"error", "not a token request (it starts with rlnmint-req1.)"}};
-        if (req.value("mint", std::string()) != authType || req.value("keyset", std::string()) != ks->value("id", std::string()))
-            return {{"error", "the request is for another mint or keyset"}};
-        if (!req.contains("B") || !req["B"].is_array() || (int64_t)req["B"].size() != q.value("n", (int64_t)0))
-            return {{"error", "the request's token count doesn't match the quote"}};
-        return {{"ok", true}, {"payTo", q["payTo"]}, {"amount", q["amount"]}, {"txHash", tx}, {"createdMs", q["createdMs"]}};
-    }
+    for (const auto& d : st_["deposits"]) if (d.value("account", std::string()) == leztx::base58(a)) return {{"error", "that deposit account is known"}};
+    st_["deposits"].push_back({{"account", leztx::base58(a)}, {"state", "activating"}, {"createdMs", now_()}});
+    save();
+    return {{"ok", true}};
+}
+
+json MintBook::depositActivated(const std::string& account, int64_t balance) {
+    std::lock_guard<std::recursive_mutex> l(m_);
+    for (auto& d : st_["deposits"])
+        if (d.value("account", std::string()) == account && d.value("state", std::string()) == "activating") {
+            d["state"] = "ready";
+            d["baseline"] = balance;
+            d["readyMs"] = now_();
+            save();
+            return {{"ok", true}};
+        }
+    return {{"error", "no activating deposit " + account}};
+}
+
+json MintBook::deposits(const std::string& state) const {
+    std::lock_guard<std::recursive_mutex> l(m_);
+    json out = json::array();
+    for (const auto& d : st_["deposits"]) if (state.empty() || d.value("state", std::string()) == state) out.push_back(d);
+    return out;
+}
+
+json MintBook::patchDeposit(const std::string& account, const json& patch) {
+    std::lock_guard<std::recursive_mutex> l(m_);
+    for (auto& d : st_["deposits"])
+        if (d.value("account", std::string()) == account) {
+            for (auto it = patch.begin(); it != patch.end(); ++it)
+                if (it.key() != "account" && it.key() != "state") d[it.key()] = it.value();
+            save();
+            return {{"ok", true}};
+        }
+    return {{"error", "no deposit " + account}};
+}
+
+json MintBook::markSwept(const std::string& account, const std::string& txHash) {
+    std::lock_guard<std::recursive_mutex> l(m_);
+    for (auto& d : st_["deposits"])
+        if (d.value("account", std::string()) == account) {
+            d["state"] = "swept";
+            d["sweptTx"] = txHash;
+            d["sweptMs"] = now_();
+            save();
+            return {{"ok", true}};
+        }
+    return {{"error", "no deposit " + account}};
+}
+
+// The request's shape against keyset ks: this mint, this keyset, n valid distinct points.
+static std::string checkRequestShape(const json& req, const std::string& mintType, const json& ks, int64_t expectN) {
+    if (req.value("mint", std::string()) != mintType) return "the request is for another mint (" + req.value("mint", std::string("?")) + ")";
+    if (req.value("keyset", std::string()) != ks.value("id", std::string())) return "the request is for another keyset";
+    if (!req.contains("B") || !req["B"].is_array() || (int64_t)req["B"].size() != expectN)
+        return "the request asks for " + std::to_string(req.contains("B") && req["B"].is_array() ? req["B"].size() : 0) + " tokens, the quote is for " + std::to_string(expectN);
+    return "";
+}
+
+json MintBook::quote(const std::string& keysetId, int64_t n, const std::string& blob) {
+    std::lock_guard<std::recursive_mutex> l(m_);
+    if (paused) return {{"error", "this mint is paused"}};
+    const json* ks = keyset(keysetId);
+    if (!ks) return {{"error", "no keyset " + keysetId}};
+    if (now_() >= ks->value("claimUntilMs", (int64_t)0)) return {{"error", "this keyset's claim period has ended; it sells nothing more"}};
+    if (n < 1 || n > kMaxN) return {{"error", "n: 1 to 100 tokens"}};
+    json req;
+    if (!unpackBlob(kReq, blob, req)) return {{"error", "not a token request (it starts with rlnmint-req1.)"}};
+    const std::string shape = checkRequestShape(req, authType, *ks, n);
+    if (!shape.empty()) return {{"error", shape}};
+    json* dep = nullptr;
+    for (auto& d : st_["deposits"]) if (d.value("state", std::string()) == "ready") { dep = &d; break; }
+    if (!dep) return {{"error", "the mint is preparing a payment account; try again in a minute"}, {"retry", true}};
+    const int64_t now = now_();
+    const std::string qid = randomHex(random_, 8);
+    (*dep)["state"] = "assigned";
+    (*dep)["quoteId"] = qid;
+    // reqHash: the request this quote will be issued for, so asking again (a lost answer) gets the
+    // same tokens signed again and a different request gets nothing. The blinded points themselves
+    // aren't kept.
+    json q = {{"quoteId", qid}, {"keyset", keysetId}, {"n", n}, {"amount", std::to_string(n * ks->value("price", (int64_t)0))},
+              {"payTo", (*dep)["account"]}, {"baseline", (*dep).value("baseline", (int64_t)0)}, {"reqHash", sha256Hex(blob.substr(blob.find(kReq)))},
+              {"createdMs", now}, {"expiresMs", now + kQuoteMs}, {"state", "open"}};
+    st_["quotes"].push_back(q);
+    save();
+    return {{"ok", true}, {"quote", {{"quoteId", qid}, {"keyset", keysetId}, {"n", n}, {"amount", q["amount"]}, {"payTo", q["payTo"]}, {"expiresMs", q["expiresMs"]}}}};
+}
+
+json MintBook::issueCheck(const std::string& quoteId) const {
+    std::lock_guard<std::recursive_mutex> l(m_);
+    for (const auto& q : st_["quotes"])
+        if (q.value("quoteId", std::string()) == quoteId)
+            return {{"ok", true}, {"payTo", q["payTo"]}, {"state", q["state"]}};
     return {{"error", "no quote " + quoteId}};
 }
 
-json MintBook::issue(const std::string& quoteId, const std::string& txHash, const std::string& blob, const json& payment) {
+json MintBook::issue(const std::string& quoteId, const std::string& blob, int64_t balance) {
     std::lock_guard<std::recursive_mutex> l(m_);
-    json c = issueCheck(quoteId, txHash, blob);
-    if (!c.value("ok", false)) return c;
-    if (!payment.is_object() || !payment.value("ok", false))
-        return {{"error", "the payment doesn't check out: " + (payment.is_object() ? payment.value("reason", std::string("no answer")) : std::string("no answer"))}};
     json* q = nullptr;
     for (auto& x : st_["quotes"]) if (x.value("quoteId", std::string()) == quoteId) q = &x;
-    // What the chain says (the module read it): paid to us, exactly the quote's amount, after the quote.
-    leztx::Id want{}, got{};
-    if (!leztx::parseAccount((*q).value("payTo", std::string()), want) || !leztx::parseAccount(payment.value("to", std::string()), got) || want != got)
-        return {{"error", "the payment went to another account, not " + (*q).value("payTo", std::string())}};
-    if (payment.value("amount", std::string()) != (*q).value("amount", std::string()))
-        return {{"error", "the payment is " + payment.value("amount", std::string("?")) + ", the quote asks for exactly " + (*q).value("amount", std::string())}};
-    if (payment.value("blockTimeMs", (int64_t)0) < (*q).value("createdMs", (int64_t)0) - 5 * kMinuteMs)
-        return {{"error", "the payment is older than the quote"}};
+    if (!q) return {{"error", "no quote " + quoteId}};
+    const size_t at = blob.find(kReq);
+    if (at == std::string::npos || sha256Hex(blob.substr(at)) != (*q).value("reqHash", std::string()))
+        return {{"error", "this isn't the request the quote was made for"}};
     const json* ks = keyset((*q)["keyset"].get<std::string>());
+    if (!ks) return {{"error", "the quote's keyset is gone"}};
+    const int64_t amount = std::stoll((*q).value("amount", std::string("0")));
+    const bool issued = (*q).value("state", std::string()) == "issued";
+    if (!issued) {
+        // balance < 0: the module couldn't read it.
+        if (balance < 0) return {{"ok", true}, {"state", "waiting"}, {"amount", (*q)["amount"]}, {"payTo", (*q)["payTo"]}, {"note", "the mint can't read its account right now"}};
+        const int64_t received = balance - (*q).value("baseline", (int64_t)0);
+        if (received < amount)
+            return {{"ok", true}, {"state", "waiting"}, {"amount", (*q)["amount"]}, {"received", std::to_string(received < 0 ? 0 : received)}, {"payTo", (*q)["payTo"]}};
+    }
     std::string why;
     json signedJ = signRequest(*ks, blob, (*q)["n"].get<int64_t>(), why);
     if (!why.empty()) return {{"error", why}};
-    // The issue record: which quote, which payment. Nothing about the blinded points or signatures.
-    (*q)["state"] = "issued";
-    (*q)["txHash"] = c["txHash"];
-    (*q)["issuedMs"] = now_();
-    st_["usedTx"].push_back(c["txHash"]);
-    bump((*q)["keyset"], "sold", (*q)["n"].get<int64_t>());
-    save();
-    std::fprintf(stderr, "[mint] quote %s issued: %lld token(s), paid by tx %s\n", quoteId.c_str(), (long long)(*q)["n"].get<int64_t>(), c["txHash"].get<std::string>().c_str());
-    return {{"ok", true}, {"n", (*q)["n"]}, {"signed", packBlob(kSig, signedJ)}};
+    if (!issued) {
+        // The issue record: which quote, what arrived. Nothing about the blinded points or signatures.
+        (*q)["state"] = "issued";
+        (*q)["received"] = std::to_string(balance - (*q).value("baseline", (int64_t)0));
+        (*q)["issuedMs"] = now_();
+        bump((*q)["keyset"], "sold", (*q)["n"].get<int64_t>());
+        for (auto& d : st_["deposits"]) if (d.value("account", std::string()) == (*q).value("payTo", std::string())) d["state"] = "paid";
+        save();
+        std::fprintf(stderr, "[mint] quote %s issued: %lld token(s)\n", quoteId.c_str(), (long long)(*q)["n"].get<int64_t>());
+    }
+    return {{"ok", true}, {"state", "issued"}, {"n", (*q)["n"]}, {"signed", packBlob(kSig, signedJ)}};
 }
 
 // A token presented back (claim, swap, refund): its keyset, its proof C == k·Y, its nullifier.
@@ -437,8 +482,7 @@ json MintBook::refund(const std::string& link, const std::string& payout) {
     st_["refunds"].push_back(r);
     bump(ks->value("id", std::string()), "refunded", 1);
     save();
-    return {{"ok", true}, {"refund", r},
-            {"note", "Recorded. The mint's operator pays refunds out with the LEZ wallet; this module can't send transfers."}};
+    return {{"ok", true}, {"refund", r}, {"note", "Recorded; the mint pays it out to " + leztx::base58(acct) + " shortly."}};
 }
 
 json MintBook::markRefundPaid(const std::string& id, const std::string& txHash) {
@@ -448,8 +492,32 @@ json MintBook::markRefundPaid(const std::string& id, const std::string& txHash) 
             r["paid"] = true;
             r["txHash"] = txHash;
             r["paidMs"] = now_();
+            r.erase("sending");
+            r.erase("lastError");
             save();
             return {{"ok", true}, {"refund", r}};
+        }
+    return {{"error", "no refund " + id}};
+}
+
+json MintBook::refundsDue() const {
+    std::lock_guard<std::recursive_mutex> l(m_);
+    json out = json::array();
+    for (const auto& r : st_["refunds"])
+        if (!r.value("paid", false) && !r.value("sending", false)) out.push_back(r);
+    return out;
+}
+
+// Set before the transfer is sent: a crash between sending and recording leaves "sending", which
+// is never paid again automatically (the operator checks it), rather than paying twice.
+json MintBook::markRefundSending(const std::string& id, bool on, const std::string& error) {
+    std::lock_guard<std::recursive_mutex> l(m_);
+    for (auto& r : st_["refunds"])
+        if (r.value("id", std::string()) == id) {
+            if (on) r["sending"] = true; else r.erase("sending");
+            if (error.empty()) r.erase("lastError"); else r["lastError"] = error;
+            save();
+            return {{"ok", true}};
         }
     return {{"error", "no refund " + id}};
 }
@@ -457,7 +525,7 @@ json MintBook::markRefundPaid(const std::string& id, const std::string& txHash) 
 json MintBook::status(int64_t approxCost) const {
     std::lock_guard<std::recursive_mutex> l(m_);
     const int64_t now = now_();
-    json out = {{"mint", authType}, {"payTo", st_.value("payTo", std::string())}, {"paused", paused}, {"keysets", json::array()},
+    json out = {{"mint", authType}, {"paused", paused}, {"keysets", json::array()},
                 {"refundsOwed", json::array()}, {"approxCost", approxCost}};
     int64_t owedTotal = 0;
     for (const auto& k : st_["keysets"]) {
@@ -484,6 +552,12 @@ json MintBook::status(int64_t approxCost) const {
             try { owedTotal += std::stoll(r.value("amount", std::string("0"))); } catch (...) {}
         }
     out["owedTotal"] = std::to_string(owedTotal);
+    json dc = json::object();
+    for (const auto& d : st_["deposits"]) { const std::string st = d.value("state", std::string()); dc[st] = dc.value(st, 0) + 1; }
+    out["deposits"] = dc;
+    int64_t open = 0;
+    for (const auto& q : st_["quotes"]) if (q.value("state", std::string()) == "open") open++;
+    out["openQuotes"] = open;
     return out;
 }
 
@@ -551,10 +625,41 @@ std::string TokenLink::payloadHex() const {
 
 // ---- the buyer's wallet -------------------------------------------------------------------------
 
+std::string MintLink::encode() const {
+    return "logos-rln-mint:1?m=" + urlEncode(mint) + "&p=" + urlEncode(peer) + "&a=" + urlEncode(addr);
+}
+
+bool MintLink::decode(const std::string& in, MintLink& o, std::string& why) {
+    const size_t at = in.find("logos-rln-mint:1?");
+    if (at == std::string::npos) { why = "not a mint link (it starts with logos-rln-mint:1?)"; return false; }
+    std::string q = in.substr(at + 17);
+    const size_t end = q.find_first_of(" \t\r\n\"'<>");
+    if (end != std::string::npos) q = q.substr(0, end);
+    o = MintLink();
+    size_t i = 0;
+    while (i <= q.size()) {
+        size_t amp = q.find('&', i);
+        if (amp == std::string::npos) amp = q.size();
+        const std::string kv = q.substr(i, amp - i);
+        const size_t eq = kv.find('=');
+        if (eq != std::string::npos) {
+            const std::string k = kv.substr(0, eq), v = urlDecode(kv.substr(eq + 1));
+            if (k == "m") o.mint = v; else if (k == "p") o.peer = v; else if (k == "a") o.addr = v;
+        }
+        i = amp + 1;
+    }
+    if (!isAuthType(o.mint)) { why = "the mint link names no mint"; return false; }
+    if (o.peer.size() < 40 || o.peer.size() > 80 || !std::all_of(o.peer.begin(), o.peer.end(), [](unsigned char c) { return std::isalnum(c); })) {
+        why = "the mint link has no peer id"; return false;
+    }
+    if (o.addr.empty() || o.addr[0] != '/') { why = "the mint link has no address"; return false; }
+    return true;
+}
+
 TokenWallet::TokenWallet(std::string path, Random random, Clock nowMs) : path_(std::move(path)), random_(std::move(random)), now_(std::move(nowMs)) {
     st_ = readFile(path_, "token wallet");
     if (!st_.is_object()) st_ = json::object();
-    for (const char* k : {"pending", "tokens"})
+    for (const char* k : {"pending", "tokens", "orders"})
         if (!st_.contains(k) || !st_[k].is_array()) st_[k] = json::array();
     st_["v"] = 1;
 }
@@ -597,8 +702,7 @@ json TokenWallet::prepare(const json& info, const std::string& ksId, int64_t n) 
     st_["pending"].push_back(p);
     save();
     return {{"ok", true}, {"request", packBlob(kReq, {{"mint", mint}, {"keyset", ksId}, {"ref", ref}, {"B", B}})}, {"ref", ref},
-            {"n", n}, {"price", std::to_string(n * price)}, {"payTo", info.value("payTo", std::string())},
-            {"next", "Ask the mint for a quote (mintQuote) for this keyset and n, pay its exact amount, then have it issue (mintIssue) with this request."}};
+            {"n", n}, {"price", std::to_string(n * price)}};
 }
 
 json TokenWallet::finish(const std::string& blob) {
@@ -687,6 +791,8 @@ json TokenWallet::list() const {
                   {"state", t.value("state", std::string())}, {"phase", phase}, {"claimUntilMs", k.value("claimUntilMs", (int64_t)0)},
                   {"refundUntilMs", k.value("refundUntilMs", (int64_t)0)}};
         if (k.contains("price")) e["price"] = k["price"];
+        if (k.contains("refundFee")) e["refundFee"] = k["refundFee"];
+        if (t.contains("sharedMs")) e["sharedMs"] = t["sharedMs"];
         if (t.value("imported", false) && !k.contains("K")) e["phase"] = "unknown (imported; its keyset's terms come with a swap)";
         out.push_back(e);
     }
@@ -699,6 +805,16 @@ json TokenWallet::exportLink(const std::string& key) const {
     if (i < 0) return {{"error", "no token " + key}};
     const json& t = st_["tokens"][(size_t)i];
     return {{"ok", true}, {"id", t["id"]}, {"state", t["state"]}, {"link", linkOf(t)}};
+}
+
+json TokenWallet::shareLink(const std::string& key) {
+    std::lock_guard<std::recursive_mutex> l(m_);
+    json r = exportLink(key);
+    if (!r.contains("link")) return r;
+    json& t = st_["tokens"][(size_t)find(key)];
+    if (!t.contains("sharedMs")) { t["sharedMs"] = now_(); save(); }
+    r["sharedMs"] = t["sharedMs"];
+    return r;
 }
 
 json TokenWallet::importLink(const std::string& link) {
@@ -737,6 +853,66 @@ json TokenWallet::swapPrepare(const std::string& key, const json& mintInfo) {
     st_["pending"].back()["replaces"] = t["id"];
     save();
     return {{"ok", true}, {"request", r["request"]}, {"link", linkOf(t)}, {"replaces", t["id"]}};
+}
+
+json TokenWallet::putOrder(const json& o) {
+    if (!o.is_object() || !o.contains("ref") || !o["ref"].is_string()) return {{"error", "an order needs a ref"}};
+    std::lock_guard<std::recursive_mutex> l(m_);
+    for (auto& x : st_["orders"])
+        if (x.value("ref", std::string()) == o["ref"].get<std::string>()) {
+            for (auto it = o.begin(); it != o.end(); ++it) x[it.key()] = it.value();
+            x["updatedMs"] = now_();
+            save();
+            return {{"ok", true}};
+        }
+    json n = o;
+    n["createdMs"] = now_();
+    n["updatedMs"] = now_();
+    st_["orders"].push_back(n);
+    save();
+    return {{"ok", true}};
+}
+
+json TokenWallet::orders(bool withRequest) const {
+    std::lock_guard<std::recursive_mutex> l(m_);
+    json out = json::array();
+    for (auto it = st_["orders"].rbegin(); it != st_["orders"].rend(); ++it) {
+        json o = *it;
+        if (!withRequest) o.erase("request");
+        out.push_back(o);
+    }
+    return out;
+}
+
+json TokenWallet::order(const std::string& ref) const {
+    std::lock_guard<std::recursive_mutex> l(m_);
+    for (const auto& x : st_["orders"]) if (x.value("ref", std::string()) == ref) return x;
+    return json();
+}
+
+json TokenWallet::dropOrder(const std::string& ref) {
+    std::lock_guard<std::recursive_mutex> l(m_);
+    auto& os = st_["orders"];
+    for (size_t i = 0; i < os.size(); i++)
+        if (os[i].value("ref", std::string()) == ref) { os.erase(os.begin() + (long)i); break; }
+    auto& pend = st_["pending"];
+    for (size_t i = 0; i < pend.size(); i++)
+        if (pend[i].value("ref", std::string()) == ref) {
+            // The blinding factors go with it: nothing can finish this request any more.
+            pend.erase(pend.begin() + (long)i);
+            break;
+        }
+    save();
+    return {{"ok", true}};
+}
+
+json TokenWallet::tokenInfo(const std::string& key) const {
+    std::lock_guard<std::recursive_mutex> l(m_);
+    const long i = find(key);
+    if (i < 0) return {{"error", "no token " + key}};
+    const json& t = st_["tokens"][(size_t)i];
+    return {{"ok", true}, {"id", t["id"]}, {"mint", t["mint"]}, {"peer", t.value("peer", std::string())}, {"addr", t.value("addr", std::string())},
+            {"keyset", t["keyset"]}, {"state", t["state"]}, {"link", linkOf(t)}};
 }
 
 json TokenWallet::setState(const std::string& key, const std::string& state) {

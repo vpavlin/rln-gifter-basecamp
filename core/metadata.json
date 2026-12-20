@@ -2,11 +2,11 @@
   "name": "rln_gifter_core",
   "display_name": "RLN Gifter Core",
   "icon": "icon.png",
-  "version": "0.2.0",
+  "version": "0.2.5",
   "type": "core",
   "interface": "universal",
   "category": "system",
-  "description": "Your own RLN membership gifter: runs the official allocator on Basecamp's libp2p node, paid by Basecamp's RLN wallet, and accepts claims that carry one of your gift codes (auth vector gift-<id>). Also redeems gift links from other gifters. Prototype mint mode: sells memberships as blind-signed bearer tokens (auth vector mint-<id>).",
+  "description": "Your own RLN membership gifter: runs the official allocator on Basecamp's libp2p node, paid by Basecamp's RLN wallet, and accepts claims that carry one of your gift codes (auth vector gift-<id>). Also redeems gift links from other gifters. Mint mode sells memberships as blind-signed bearer tokens (auth vector mint-<id>), paid on LEZ through lez_core.",
   "main": "rln_gifter_core_plugin",
   "dependencies": [
     "libp2p_module",
@@ -16,14 +16,20 @@
   ],
   "nix": {
     "packages": {
-      "build": ["libsodium", "openssl"],
-      "runtime": ["libsodium"]
+      "build": [
+        "libsodium"
+      ],
+      "runtime": [
+        "libsodium"
+      ]
     },
     "external_libraries": [],
     "cmake": {
       "find_packages": [],
       "extra_sources": [],
-      "extra_include_dirs": ["src"],
+      "extra_include_dirs": [
+        "src"
+      ],
       "extra_link_libraries": []
     }
   }

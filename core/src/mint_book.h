@@ -37,21 +37,26 @@ struct MintBook {
     // A new keyset. o: {"price" (units per membership), "rate" (100..600), "claimUntilMs" | "claimMinutes",
     // "refundMinutes" (after claimUntil), "refundFee" (units kept from a refund)}. -> {"ok", "keyset": public part}.
     json createKeyset(const json& o);
-    // What buyers need: {"mint", "payTo", "keysets": [{id, K, price, rate, claimUntilMs, refundUntilMs, refundFee}]}.
+    // What buyers need: {"mint", "keysets": [{id, K, price, rate, claimUntilMs, refundUntilMs, refundFee}]}.
     json info() const;
-    void setPayTo(const std::string& account);   // LEZ account the purchases are paid to (base58)
-    std::string payTo() const;
 
-    // -> {"ok", "quote": {quoteId, keyset, n, amount, payTo, expiresMs}}. amount = n·price + a small
-    // tag unique among open quotes; the payment must be exactly that.
-    json quote(const std::string& keysetId, int64_t n);
-    // Before the payment is checked: what to check. -> {"ok", "payTo", "amount", "txHash"} or {"error"}.
-    json issueCheck(const std::string& quoteId, const std::string& txHash, const std::string& requestBlob) const;
-    // payment: what the chain says about txHash (the module reads it): {"ok": true, "to" (account),
-    // "amount" (decimal), "blockTimeMs"}, or {"ok": false, "reason"}. It must pay payTo exactly the
-    // quote's amount, no earlier than the quote.
-    // -> {"ok", "signed": blob, "n"} or {"error"}.
-    json issue(const std::string& quoteId, const std::string& txHash, const std::string& requestBlob, const json& payment);
+    // Payment accounts (see mint_book.cpp): one fresh LEZ account per quote, activated by the mint.
+    json addDeposit(const std::string& account);                       // created, activation sent
+    json depositActivated(const std::string& account, int64_t balance);  // it exists; balance = baseline
+    json deposits(const std::string& state = "") const;               // activating|ready|assigned|paid|swept
+    json markSwept(const std::string& account, const std::string& txHash);
+    json patchDeposit(const std::string& account, const json& patch);   // bookkeeping fields (activation tries)
+
+    // A quote for n tokens of a keyset, made for one token request (its blinded points). It takes a
+    // ready deposit account. -> {"ok", "quote": {quoteId, keyset, n, amount, payTo, expiresMs}}, or
+    // {"error", "retry": true} while no deposit account is ready.
+    json quote(const std::string& keysetId, int64_t n, const std::string& requestBlob);
+    // Which account to read the balance of before issue(). -> {"ok", "payTo", "state"} or {"error"}.
+    json issueCheck(const std::string& quoteId) const;
+    // balance: what the quote's deposit account holds now (-1 = unknown). Issues once baseline +
+    // amount has arrived; the same request asked again later gets the same tokens signed again.
+    // -> {"ok", "state": "waiting", "amount", "received"} | {"ok", "state": "issued", "signed", "n"} | {"error"}.
+    json issue(const std::string& quoteId, const std::string& requestBlob, int64_t balance);
 
     // The allocator's auth question. request: {"auth_type", "payload_hex", "action_hex", ...}.
     json verify(const json& request);
@@ -60,6 +65,8 @@ struct MintBook {
     // A token back for a refund (only in its keyset's refund window). -> {"ok", "refund": {...}} or {"error"}.
     json refund(const std::string& tokenLink, const std::string& payoutAccount);
     json markRefundPaid(const std::string& refundId, const std::string& txHash);
+    json refundsDue() const;   // owed, not being sent
+    json markRefundSending(const std::string& refundId, bool on, const std::string& error = "");
 
     // Accounting: per keyset sold/claimed/refunded/swapped/outstanding, owed refunds.
     json status(int64_t approxCostPerMembership) const;
@@ -79,7 +86,7 @@ private:
     Random random_;
     Clock now_;
     mutable std::recursive_mutex m_;
-    json st_;   // {"v", "payTo", "paused", "keysets", "quotes", "usedTx", "spent", "refunds", "counters"}
+    json st_;   // {"v", "paused", "keysets", "quotes", "deposits", "spent", "refunds", "counters"}
 };
 
 // A token as a link: logos-rln-token:1?t=mint-<id>&s=<keyset>&x=<b64>&c=<b64>[&rate=][&r=&c2=][&p=&a=]
@@ -97,7 +104,7 @@ struct TokenLink {
 struct TokenWallet {
     TokenWallet(std::string path, Random random, Clock nowMs);
 
-    // mintInfo: MintBook::info() (plus optional "peer"/"addr" hints). -> {"ok", "request": blob, "ref", "n", "price", "payTo"}.
+    // mintInfo: MintBook::info() (plus optional "peer"/"addr" hints). -> {"ok", "request": blob, "ref", "n", "price"}.
     json prepare(const json& mintInfo, const std::string& keysetId, int64_t n);
     // The mint's answer: check every proof against the published key, unblind, keep. -> {"ok", "tokens": [ids]}.
     json finish(const std::string& signedBlob);
@@ -106,8 +113,19 @@ struct TokenWallet {
     json swapPrepare(const std::string& idOrIndex, const json& mintInfo);
     json list() const;   // without secrets: id, mint, keyset, state, claim/refund windows
     json exportLink(const std::string& idOrIndex) const;
+    // exportLink + remember when the link was first handed out (the mint never tells the buyer a token was used).
+    json shareLink(const std::string& idOrIndex);
     json importLink(const std::string& link);
     json setState(const std::string& idOrIndex, const std::string& state);
+
+    // Purchases over the network (the module drives them): one order per request, kept until its
+    // tokens arrive. o: {"ref", "mintLink", "keyset", "n", "request", "quote", "state", ...}.
+    json putOrder(const json& o);                 // insert or merge by ref
+    json orders(bool withRequest = false) const;  // newest first; the request blob only when asked
+    json order(const std::string& ref) const;     // null when unknown
+    json dropOrder(const std::string& ref);       // and its pending request
+    // The mint (its link) a held token came from, for a swap or a refund.
+    json tokenInfo(const std::string& idOrIndex) const;   // {"id","mint","peer","addr","keyset","state","link"}
 
 private:
     long find(const std::string& idOrIndex) const;
@@ -117,6 +135,13 @@ private:
     Clock now_;
     mutable std::recursive_mutex m_;
     json st_;   // {"pending": [...], "tokens": [...]}
+};
+
+// Where a mint answers: logos-rln-mint:1?m=mint-<id>&p=<peer id>&a=<multiaddr>
+struct MintLink {
+    std::string mint, peer, addr;
+    std::string encode() const;
+    static bool decode(const std::string& s, MintLink& out, std::string& why);
 };
 
 // The keyset id: 16 hex of SHA-256 over K and its terms, so a published id pins the key (a buyer

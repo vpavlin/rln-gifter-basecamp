@@ -58,50 +58,62 @@ public:
     // Claim a membership with a gift link or a mint token link. Background; status().redeem follows it.
     std::string redeem(const std::string& link);
 
-    // ---- mint mode (prototype): sell memberships as blind-signed bearer tokens ----
+    // ---- mint mode: sell memberships as blind-signed bearer tokens ----
+    // The mint answers buyers on its libp2p node (protocol /logos/rln-mint/1.0.0) and is paid into
+    // a fresh LEZ deposit account per order, held in its own wallet in lez_core. See README "Mint mode".
 
     // A new keyset. optionsJson: {"price", "rate"?, "claimMinutes" | "claimUntilMs", "refundMinutes"?, "refundFee"?}.
     std::string mintCreateKeyset(const std::string& optionsJson);
 
-    // What buyers need (paste it to them): mint auth type, payTo, keysets (id, K, terms), address hint.
+    // Turn the mint on: opens (or creates) its wallet in lez_core, keeps deposit accounts ready, sweeps
+    // payments, tops up the RLN payer, pays refunds, and answers buyers once the node serves.
+    // optionsJson: {"poolSize"?: 2, "topUpBelow"?: units, "topUpTo"?: units, "reserve"?: units}.
+    std::string mintStart(const std::string& optionsJson);
+
+    // What buyers see: mint id, keysets (id, K, terms), address.
     std::string mintInfo();
 
-    // The LEZ account purchases are paid to ("" = the RLN wallet's account).
-    std::string mintSetPayTo(const std::string& account);
+    // The link buyers open: logos-rln-mint:1?m=…&p=…&a=…
+    std::string mintLink();
 
-    // A quote for n tokens: {quoteId, amount (pay exactly this), payTo, expiresMs}.
-    std::string mintQuote(const std::string& keysetId, const std::string& n);
-
-    // Check the payment on chain (LEZ sequencer) and sign the request's blinded points. -> {"signed"}.
-    std::string mintIssue(const std::string& quoteId, const std::string& txHash, const std::string& request);
-
-    // A held token (its link) for a fresh one in the same keyset; request from tokenSwapPrepare. -> {"signed"}.
-    std::string mintSwap(const std::string& tokenLink, const std::string& request);
-
-    // A token back, in its keyset's refund window: recorded as owed to payoutAccount (the operator pays it out).
-    std::string mintRefund(const std::string& tokenLink, const std::string& payoutAccount);
-
-    // The operator paid an owed refund (txHash of the payout).
+    // An owed refund the operator paid by hand (txHash of the payout); the mint pays them itself otherwise.
     std::string mintRefundPaid(const std::string& refundId, const std::string& txHash);
 
-    // Buyer side: blind n token secrets for a keyset of mintInfoJson. -> {"request"} for the mint (via whoever pays).
-    std::string tokenPrepare(const std::string& mintInfoJson, const std::string& keysetId, const std::string& n);
+    // ---- buying ----
 
-    // Buyer side: the mint's answer. Checks every DLEQ proof against the published key, unblinds, keeps.
-    std::string tokenFinish(const std::string& signedBlob);
+    // Ask a mint (its link) for its keysets. Background; status().buy.mints[link] shows them.
+    std::string mintOpen(const std::string& mintLink);
 
-    // Buyer side: held tokens (no secrets).
+    // Buy n tokens of a keyset: blind them, get a quote (a deposit account and the amount), then
+    // wait for the payment and collect the tokens. Background; status().buy.orders follows it.
+    std::string buy(const std::string& mintLink, const std::string& keysetId, const std::string& n);
+
+    // Pay an order from this Basecamp's LEZ wallet (lez_core, e.g. the LEZ App's): fromAccount is a
+    // public account id (hex or base58). Background; the order shows "payTx" or "payError".
+    std::string orderPay(const std::string& ref, const std::string& fromAccount);
+
+    // Forget an order that was never paid (its blinding factors go too).
+    std::string orderCancel(const std::string& ref);
+
+    // The LEZ wallet's public accounts and balances (lez_core). Background; status().buy.lez shows them.
+    std::string lezAccounts();
+
+    // Held tokens (no secrets).
     std::string tokenList();
 
-    // Buyer side: a token as a link (id or index), to give away or to claim with redeem.
+    // A token as a link (id or index), to give away or to claim with redeem.
     std::string tokenExport(const std::string& idOrIndex);
+    // tokenExport that also records the link as handed out (shown as "Shared …" in the list).
+    std::string tokenShare(const std::string& idOrIndex);
 
-    // Keep a token link received from someone (to swap it, cutting the giver out).
+    // Keep a token link received from someone (to swap or refund it later).
     std::string tokenImport(const std::string& link);
 
-    // A request to swap a held token for a fresh one: {"request", "link"} for mintSwap. mintInfoJson
-    // ("" for a token bought here) gives the keyset's key for a token imported from a link.
-    std::string tokenSwapPrepare(const std::string& idOrIndex, const std::string& mintInfoJson);
+    // Swap a held token for a fresh one at its mint (cuts out whoever else knows the old link). Background.
+    std::string tokenSwap(const std::string& idOrIndex);
+
+    // Hand a held token back in its keyset's refund window; the mint pays price − fee to payoutAccount. Background.
+    std::string tokenRefund(const std::string& idOrIndex, const std::string& payoutAccount);
 
 private:
     RlnGifterCorePrivate* d;

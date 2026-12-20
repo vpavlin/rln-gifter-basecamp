@@ -107,6 +107,122 @@ Item {
 
     function say(text, bad) { root.note = text; root.noteBad = !!bad }
 
+    // ── buying (mint mode)
+    property string mintKey: ""        // the mint link opened (as the core normalised it)
+    property string buyError: ""
+    property bool buying: false
+    property var tokens: []            // tokenList()
+    property string tokensKey: ""
+    property string copiedToken: ""
+    property string refundFor: ""      // the token whose hand-back row is open
+    readonly property var buySt: st && st.buy ? st.buy : ({})
+    readonly property var mintSt: (buySt.mints && mintKey !== "" && buySt.mints[mintKey]) ? buySt.mints[mintKey] : ({ state: mintKey === "" ? "none" : "asking" })
+    readonly property var mintInfo: mintSt.info || ({})
+    readonly property var offers: (mintInfo.keysets || []).filter(function (k) { return k.onSale !== false && k.claimUntilMs > Date.now() })
+    readonly property var openOrders: (buySt.orders || []).filter(function (o) { return o.state !== "done" })
+    readonly property var lezAccts: buySt.lez && buySt.lez.accounts ? buySt.lez.accounts : []
+    readonly property var liveTokens: tokens.filter(function (t) { return t.state === "held" && t.phase !== "expired" })
+    readonly property var shownTokens: tokens.filter(function (t) { return t.state !== "swapped" }).reverse()
+    readonly property bool onBuyTab: tabs.currentIndex === 2
+
+    function isClaimLink(t) { return t.indexOf("logos-rln-gift:") >= 0 || t.indexOf("logos-rln-token:") >= 0 }
+    function linksWord(n) { return n === 1 ? qsTr("1 membership link") : qsTr("%1 membership links").arg(n) }
+    function shortAcct(a) { a = String(a || ""); return a.length > 14 ? a.slice(0, 6) + "…" + a.slice(-6) : a }
+    function dayTime(ms) { return ms ? new Date(ms).toLocaleString(Qt.locale(), "d MMM, HH:mm") : "" }
+    function richestAcct(amount) {
+        var best = -1, bestBal = -1
+        for (var i = 0; i < root.lezAccts.length; i++) { var b = Number(root.lezAccts[i].balance || 0); if (b > bestBal) { bestBal = b; best = i } }
+        return best
+    }
+    function lezNote() {
+        var e = buySt.lez && buySt.lez.error ? String(buySt.lez.error) : ""
+        if (e.indexOf("isn't installed") >= 0) return qsTr("Pay with any LEZ wallet. To pay from Basecamp instead, install the LEZ App.")
+        return qsTr("Pay with any LEZ wallet. To pay from Basecamp instead, open the LEZ App and unlock your wallet; it shows up here.")
+    }
+    function mintErrorText(e) {
+        e = String(e || "")
+        if (e.indexOf("can't reach") >= 0) return qsTr("Couldn't reach the mint. It may be offline; try again later.")
+        if (e.indexOf("libp2p_module") >= 0) return qsTr("Logos Messaging isn't running here. Open an app that uses it, such as Chat, and try again.")
+        return root.cap(e)
+    }
+    function orderErrorText(e) {
+        e = String(e || "")
+        if (e.indexOf("interrupted") >= 0) return qsTr("Basecamp closed before the mint answered. Nothing was paid; buy again.")
+        if (e.indexOf("can't reach") >= 0) return qsTr("Couldn't reach the mint. Nothing was paid; try again later.")
+        return root.cap(e) + "."
+    }
+    function tokenTitle(t) {
+        if (t.state === "refunded") return qsTr("Handed back")
+        if (t.state === "spent" || t.state === "used") return qsTr("Used")
+        if (t.phase === "claimable" && t.sharedMs) return qsTr("Membership link, shared")
+        if (t.phase === "claimable") return qsTr("Membership link, ready to give")
+        if (t.phase === "refundable") return qsTr("Unused, can be handed back")
+        if (t.phase === "expired") return qsTr("Expired")
+        return qsTr("Membership link")
+    }
+    function tokenWhen(t) {
+        if (t.state === "refunded") return ""
+        if (t.phase === "claimable" && t.sharedMs) return qsTr("Copied %1. Works until %2, unless it's already been used.").arg(root.dayTime(t.sharedMs)).arg(root.dayTime(t.claimUntilMs))
+        if (t.phase === "claimable") return qsTr("Works until %1").arg(root.dayTime(t.claimUntilMs))
+        if (t.phase === "refundable") return qsTr("Hand it back by %1 for %2 units").arg(root.dayTime(t.refundUntilMs)).arg(root.units(String((t.price || 0) - (t.refundFee || 0))))
+        if (String(t.phase).indexOf("unknown") === 0) return qsTr("Received from someone. Get a fresh link to see its terms.")
+        return ""
+    }
+    function tokenOpText(op) {
+        if (!op) return ""
+        if (op.state === "working") return op.op === "swap" ? qsTr("Getting a fresh link…") : qsTr("Handing it back…")
+        if (op.state === "failed") return root.cap(op.message || qsTr("That didn't work."))
+        if (op.op === "refund") return qsTr("The mint is paying the refund to %1.").arg(op.refund ? root.shortAcct(op.refund.payout) : qsTr("your account"))
+        return root.cap(op.message || "")
+    }
+
+    function refreshTokens() {
+        callVia("tokenList", [], function (raw) {
+            var v = parse(raw)
+            if (!v || !v.length && v.length !== 0) return
+            var key = JSON.stringify(v)
+            if (key !== root.tokensKey) { root.tokensKey = key; root.tokens = v }
+        })
+    }
+    function openMint(text) {
+        root.buyError = ""
+        callVia("mintOpen", [text.trim()], function (raw) {
+            var r = parse(raw)
+            if (r && r.ok) { root.mintKey = r.key; statusSoon.restart() }
+            else root.buyError = r && r.error ? root.cap(r.error) : qsTr("RLN Gifter didn't answer.")
+        })
+    }
+    function buyFrom(keysetId, n) {
+        root.buying = true; root.buyError = ""
+        callVia("buy", [root.mintKey, keysetId, String(n)], function (raw) {
+            root.buying = false
+            var r = parse(raw)
+            if (!r || !r.ok) root.buyError = r && r.error ? root.cap(r.error) : qsTr("RLN Gifter didn't answer.")
+            callVia("lezAccounts", [], function () {})
+            statusSoon.restart()
+            buyScroll.ScrollBar.vertical.position = 0
+        })
+    }
+    function payOrder(ref, account) { callVia("orderPay", [ref, account], function () { statusSoon.restart() }) }
+    function cancelOrder(ref) { callVia("orderCancel", [ref], function () { statusSoon.restart() }) }
+    function copyToken(id) {
+        callVia("tokenShare", [id], function (raw) {
+            var r = parse(raw)
+            if (r && r.link) { root.copy(r.link); root.copiedToken = id; copiedTokenTimer.restart(); root.refreshTokens() }
+        })
+    }
+    function useToken(id) {
+        callVia("tokenExport", [id], function (raw) {
+            var r = parse(raw)
+            if (!r || !r.link) return
+            linkArea.text = r.link
+            tabs.currentIndex = 1
+            root.claim()
+        })
+    }
+    function swapToken(id) { callVia("tokenSwap", [id], function () { tokensSoon.restart() }) }
+    function refundToken(id, account) { root.refundFor = ""; callVia("tokenRefund", [id, account], function () { tokensSoon.restart() }) }
+
     function refresh() {
         if (root.statusInFlight) return
         root.statusInFlight = true
@@ -201,6 +317,10 @@ Item {
     Timer { interval: 15000; repeat: true; running: root.visible; triggeredOnStart: true; onTriggered: root.refreshGifts() }
     Timer { interval: 60000; repeat: true; running: root.visible; triggeredOnStart: true; onTriggered: root.refreshWallet() }
     Timer { id: statusSoon; interval: 1500; onTriggered: root.refresh() }
+    Timer { interval: 5000; repeat: true; running: root.visible && root.onBuyTab; triggeredOnStart: true; onTriggered: root.refreshTokens() }
+    Timer { interval: 30000; repeat: true; running: root.visible && root.onBuyTab; triggeredOnStart: true; onTriggered: root.callVia("lezAccounts", [], function () {}) }
+    Timer { id: tokensSoon; interval: 1500; onTriggered: root.refreshTokens() }
+    Timer { id: copiedTokenTimer; interval: 1500; onTriggered: root.copiedToken = "" }
 
     // ── words
     function cap(s) { s = String(s || ""); return s.length ? s.charAt(0).toUpperCase() + s.slice(1) : s }
@@ -410,6 +530,7 @@ Item {
             Layout.leftMargin: root.gapXL; Layout.rightMargin: root.gapXL
             LogosTabButton { text: qsTr("Give a membership") }
             LogosTabButton { text: qsTr("Claim a gift") }
+            LogosTabButton { text: qsTr("Buy memberships") }
         }
 
         LogosStateView {
@@ -971,15 +1092,15 @@ Item {
                             id: linkArea
                             Layout.fillWidth: true
                             Layout.preferredHeight: 96
-                            placeholderText: qsTr("Paste the gift link here (it starts with logos-rln-gift:)")
+                            placeholderText: qsTr("Paste the gift link here (it starts with logos-rln-gift: or logos-rln-token:)")
                             wrapMode: TextEdit.WrapAnywhere
                             onTextChanged: root.receiveError = ""
                         }
                         Small {
-                            readonly property bool looksWrong: linkArea.text.trim() !== "" && linkArea.text.indexOf("logos-rln-gift:") < 0
+                            readonly property bool looksWrong: linkArea.text.trim() !== "" && !root.isClaimLink(linkArea.text)
                             visible: looksWrong
                             color: root.cWarn
-                            text: qsTr("That doesn't look like a gift link. A gift link starts with logos-rln-gift:")
+                            text: qsTr("That doesn't look like a gift link. A gift link starts with logos-rln-gift: or logos-rln-token:")
                         }
                         LogosNotice {
                             Layout.fillWidth: true
@@ -990,10 +1111,285 @@ Item {
                         LogosButton {
                             Layout.topMargin: root.gapXS
                             variant: LogosButton.Variant.Primary
-                            enabled: linkArea.text.indexOf("logos-rln-gift:") >= 0
+                            enabled: root.isClaimLink(linkArea.text)
                             text: root.claimResult && root.claimState === "failed" ? qsTr("Try again") : qsTr("Claim my membership")
                                         font.pixelSize: root.fBody
                             onClicked: root.claim()
+                        }
+                    }
+                }
+            }
+
+            // ════════════════ Buy memberships (from a mint)
+            ScrollView {
+                id: buyScroll
+                clip: true
+                contentWidth: availableWidth
+
+                ColumnLayout {
+                    x: Math.max(root.gapXL, (buyScroll.availableWidth - width) / 2)
+                    width: Math.min(buyScroll.availableWidth - root.gapXL * 2, root.contentMax)
+                    spacing: root.gapL
+
+                    // ── orders on their way
+                    Repeater {
+                        model: root.openOrders
+                        delegate: Card {
+                            id: orderCard
+                            required property var modelData
+                            readonly property var o: modelData
+                            readonly property var q: o.quote || ({})
+                            readonly property bool waitingPay: o.state === "awaiting_payment"
+                            spacing: root.gap
+
+                            Heading {
+                                text: o.state === "quoting" ? qsTr("Getting a price from the mint…")
+                                    : o.state === "failed" ? qsTr("This purchase didn't go through")
+                                    : o.payTx ? qsTr("Payment sent, waiting for your links")
+                                    : qsTr("Pay %1 units for %2").arg(root.units(q.amount)).arg(root.linksWord(o.n))
+                            }
+                            Para {
+                                visible: orderCard.waitingPay && !o.payTx
+                                text: qsTr("Send exactly this amount to the payment account below. It belongs to this purchase only. Your links appear here by themselves once the mint sees the payment, usually within two minutes.")
+                            }
+                            Para {
+                                visible: orderCard.waitingPay && !!o.payTx
+                                text: (o.received && o.received !== "0")
+                                    ? qsTr("The mint has received %1 of %2 units so far.").arg(root.units(o.received)).arg(root.units(q.amount))
+                                    : qsTr("The network is confirming your payment. This usually takes a minute or two; you can close this window.")
+                            }
+                            Para { visible: o.state === "quoting"; text: qsTr("This takes a few seconds. The mint has to be online.") }
+
+                            Fact {
+                                visible: orderCard.waitingPay
+                                label: qsTr("Amount")
+                                LogosCopyableText { Layout.fillWidth: true; text: q.amount || ""; textItem.font.pixelSize: root.fBody }
+                            }
+                            Fact {
+                                visible: orderCard.waitingPay
+                                label: qsTr("Pay to")
+                                LogosCopyableText { Layout.fillWidth: true; text: q.payTo || ""; textItem.font.pixelSize: root.fSmall }
+                            }
+
+                            // Paying from this Basecamp's LEZ wallet
+                            RowLayout {
+                                Layout.fillWidth: true
+                                visible: orderCard.waitingPay && !o.payTx && root.lezAccts.length > 0
+                                spacing: root.gap
+                                LogosComboBox {
+                                    id: fromAcct
+                                    Layout.fillWidth: true
+                                    Accessible.name: qsTr("Pay from")
+                                    model: root.lezAccts.map(function (a) { return root.shortAcct(a.account) + "  ·  " + root.units(a.balance) + " " + qsTr("units") })
+                                    currentIndex: root.richestAcct(q.amount)
+                                }
+                                LogosButton {
+                                    variant: LogosButton.Variant.Primary
+                                    enabled: !o.paying && fromAcct.currentIndex >= 0
+                                    text: o.paying ? qsTr("Paying…") : qsTr("Pay from my LEZ wallet")
+                                    font.pixelSize: root.fBody
+                                    onClicked: root.payOrder(o.ref, root.lezAccts[fromAcct.currentIndex].account)
+                                }
+                            }
+                            Small {
+                                visible: orderCard.waitingPay && !o.payTx && root.lezAccts.length === 0
+                                text: root.lezNote()
+                            }
+                            LogosNotice {
+                                Layout.fillWidth: true
+                                shown: orderCard.waitingPay && !!o.payError
+                                severity: LogosNotice.Error
+                                message: qsTr("The payment wasn't sent: %1").arg(o.payError || "")
+                            }
+                            LogosNotice {
+                                Layout.fillWidth: true
+                                shown: o.state === "failed"
+                                severity: LogosNotice.Warning
+                                message: root.orderErrorText(o.lastError)
+                            }
+                            RowLayout {
+                                spacing: root.gap
+                                visible: o.state === "failed" || (orderCard.waitingPay && !o.payTx)
+                                LogosButton {
+                                    text: o.state === "failed" ? qsTr("Remove") : qsTr("Cancel purchase")
+                                    font.pixelSize: root.fBody
+                                    onClicked: root.cancelOrder(o.ref)
+                                }
+                                Small { visible: orderCard.waitingPay; Layout.fillWidth: true; text: qsTr("Only cancel if you haven't paid: a payment made after cancelling can't be collected.") }
+                            }
+                        }
+                    }
+
+                    // ── buy
+                    Card {
+                        spacing: root.gap
+                        Heading { text: qsTr("Buy memberships to give away") }
+                        Para {
+                            text: qsTr("A mint sells memberships as links. You pay once, in LEZ, and get one link per membership. Give a link to anyone: it gets them a membership, with nothing for them to pay. The mint can't tell which link came from which purchase, so nobody can trace a membership back to you.")
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: root.gap
+                            LogosTextField {
+                                id: mintField
+                                Layout.fillWidth: true
+                                placeholderText: qsTr("Paste a mint link (it starts with logos-rln-mint:)")
+                                Connections { target: mintField.textInput; function onAccepted() { if (mintField.text.indexOf("logos-rln-mint:") >= 0) root.openMint(mintField.text) } }
+                            }
+                            LogosButton {
+                                text: qsTr("Open")
+                                font.pixelSize: root.fBody
+                                enabled: mintField.text.indexOf("logos-rln-mint:") >= 0
+                                onClicked: root.openMint(mintField.text)
+                            }
+                        }
+                        Small { visible: root.mintSt.state === "asking"; text: qsTr("Asking the mint what it sells…") }
+                        LogosNotice {
+                            Layout.fillWidth: true
+                            shown: root.mintSt.state === "failed" || root.buyError !== ""
+                            severity: LogosNotice.Error
+                            message: root.buyError !== "" ? root.buyError : root.mintErrorText(root.mintInfo.error)
+                        }
+                        Small {
+                            visible: root.mintSt.state === "ready" && root.offers.length === 0
+                            text: qsTr("This mint has nothing on sale right now.")
+                        }
+                        Repeater {
+                            model: root.offers
+                            delegate: Rectangle {
+                                id: offer
+                                required property var modelData
+                                readonly property var k: modelData
+                                Layout.fillWidth: true
+                                implicitHeight: offerRow.implicitHeight + root.gap * 2
+                                radius: root.radius
+                                color: root.cInset
+                                border.color: root.cLine
+                                RowLayout {
+                                    id: offerRow
+                                    anchors.fill: parent
+                                    anchors.margins: root.gap
+                                    spacing: root.gap
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: root.gapXS
+                                        LogosText {
+                                            Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                            text: qsTr("%1 units per membership").arg(root.units(offer.k.price))
+                                            color: root.cText; font.pixelSize: root.fBody; font.weight: Font.DemiBold
+                                        }
+                                        Small {
+                                            text: qsTr("Links work until %1. Unused ones can be handed back until %2 for %3 units each.")
+                                                .arg(root.dayTime(offer.k.claimUntilMs)).arg(root.dayTime(offer.k.refundUntilMs))
+                                                .arg(root.units(String((offer.k.price || 0) - (offer.k.refundFee || 0))))
+                                        }
+                                    }
+                                    LogosSpinBox { id: qty; from: 1; to: 20; value: 1; editable: true }
+                                    LogosButton {
+                                        variant: LogosButton.Variant.Primary
+                                        text: qty.value === 1 ? qsTr("Buy 1") : qsTr("Buy %1").arg(qty.value)
+                                        font.pixelSize: root.fBody
+                                        enabled: !root.buying
+                                        onClicked: root.buyFrom(offer.k.id, qty.value)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ── the links bought or received
+                    Card {
+                        spacing: 0
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.bottomMargin: root.gapS
+                            Heading { text: qsTr("Your membership links"); Layout.fillWidth: false }
+                            LogosText { visible: root.liveTokens.length > 0; text: String(root.liveTokens.length); color: root.cFaint; font.pixelSize: root.fLead }
+                            Item { Layout.fillWidth: true }
+                        }
+                        Para {
+                            visible: root.shownTokens.length === 0
+                            text: qsTr("None yet. The links you buy show up here. Copy one and send it in a private chat, or use one yourself.")
+                        }
+                        Repeater {
+                            model: root.shownTokens
+                            delegate: ColumnLayout {
+                                id: tokRow
+                                required property var modelData
+                                readonly property var t: modelData
+                                readonly property bool usable: t.state === "held" && t.phase === "claimable"
+                                readonly property bool refundable: t.state === "held" && t.phase === "refundable"
+                                readonly property bool working: !!(t.op && t.op.state === "working")
+                                Layout.fillWidth: true
+                                spacing: root.gapS
+                                Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: root.cLine; Layout.topMargin: root.gapS }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: root.gap
+                                    Rectangle { implicitWidth: 8; implicitHeight: 8; radius: 4; color: tokRow.usable ? root.cAccent : tokRow.refundable ? root.cWarn : root.cFaint }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 2
+                                        LogosText { Layout.fillWidth: true; text: root.tokenTitle(tokRow.t); color: tokRow.usable || tokRow.refundable ? root.cText : root.cSub; font.pixelSize: root.fBody; wrapMode: Text.WordWrap }
+                                        Small { text: root.tokenWhen(tokRow.t); visible: text !== "" }
+                                    }
+                                    LogosButton {
+                                        visible: tokRow.usable
+                                        variant: tokRow.t.sharedMs ? LogosButton.Variant.Secondary : LogosButton.Variant.Primary
+                                        text: root.copiedToken === tokRow.t.id ? qsTr("Copied ✓") : qsTr("Copy link")
+                                        font.pixelSize: root.fBody
+                                        enabled: !tokRow.working
+                                        onClicked: root.copyToken(tokRow.t.id)
+                                    }
+                                    LogosButton {
+                                        visible: tokRow.refundable
+                                        text: qsTr("Hand back")
+                                        font.pixelSize: root.fBody
+                                        enabled: !tokRow.working
+                                        onClicked: { root.refundFor = tokRow.t.id; refundField.text = root.lezAccts.length ? root.lezAccts[0].account : "" }
+                                    }
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.leftMargin: 20
+                                    visible: tokRow.usable && !tokRow.working
+                                    spacing: root.gapL
+                                    LogosLink { text: qsTr("Use it myself"); underline: false; linkColor: root.cSub; onActivated: root.useToken(tokRow.t.id) }
+                                    LogosLink { text: qsTr("Get a fresh link"); underline: false; linkColor: root.cSub; onActivated: root.swapToken(tokRow.t.id) }
+                                    Item { Layout.fillWidth: true }
+                                }
+                                Small {
+                                    Layout.leftMargin: 20
+                                    visible: !!tokRow.t.op && tokRow.t.op.state !== "done" || (!!tokRow.t.op && tokRow.t.op.op === "refund")
+                                    color: tokRow.t.op && tokRow.t.op.state === "failed" ? root.cWarn : root.cFaint
+                                    text: root.tokenOpText(tokRow.t.op)
+                                }
+                                // Handing back: where the refund goes
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    Layout.leftMargin: 20
+                                    visible: root.refundFor === tokRow.t.id
+                                    spacing: root.gapS
+                                    Small { text: qsTr("The mint pays %1 units to this LEZ account:").arg(root.units(String((tokRow.t.price || 0) - (tokRow.t.refundFee || 0)))) }
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: root.gap
+                                        LogosTextField {
+                                            id: refundField
+                                            Layout.fillWidth: true
+                                            placeholderText: qsTr("Your LEZ account")
+                                        }
+                                        LogosButton {
+                                            variant: LogosButton.Variant.Primary
+                                            text: qsTr("Hand back")
+                                            font.pixelSize: root.fBody
+                                            enabled: refundField.text.trim().length >= 32
+                                            onClicked: root.refundToken(tokRow.t.id, refundField.text.trim())
+                                        }
+                                        LogosButton { text: qsTr("Cancel"); font.pixelSize: root.fBody; onClicked: root.refundFor = "" }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

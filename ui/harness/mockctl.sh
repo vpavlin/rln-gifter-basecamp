@@ -8,6 +8,9 @@
 #   MOCK_GIFTS    some (default) | none
 #   MOCK_REDEEM   idle (default) | asking | granted | already | refused | failed
 #   MOCK_STAGE    keystore | gifter | chain (default) — the stage while asking
+#   MOCK_BUY      none (default) | mint (a mint opened) | quoting | awaiting | paid | failed — the Buy tab
+#   MOCK_LEZ      1 (default) = a LEZ wallet is open | 0
+#   MOCK_TOKENS   some (default) | none
 exec python3 - "$4" "${5:-}" <<'PY'
 import json, os, sys, time
 m = sys.argv[1]
@@ -52,7 +55,34 @@ def status():
             'paused': E('MOCK_PAUSED') == '1', 'authType': 'gift-wv8h7d8k', 'rate': 100,
             'publicAddr': '' if sv != 'serving' else '/ip4/203.0.113.5/tcp/9111', 'registry': 'rln-devnet', 'ownNode': False}
 
-if m == 'status': r = status()
+mlink = 'logos-rln-mint:1?m=mint-7m9netsv&p=16Uiu2HAkw7fikbaDnD3wAua6Sk2d5UaZwPLbhYRHHR2KHDftkRZb&a=%2Fip4%2F128.140.55.128%2Ftcp%2F9113'
+def buy():
+    b = E('MOCK_BUY', 'none')
+    out = {'mints': {}, 'tokenOps': {}, 'orders': []}
+    if b != 'none':
+        out['mints'][mlink] = {'state': 'ready', 'checkedMs': now, 'info': {'mint': 'mint-7m9netsv', 'keysets': [
+            {'id': '5828ac20bf88ca80', 'price': 80000000, 'rate': 100, 'claimUntilMs': now + 30 * day, 'refundUntilMs': now + 37 * day, 'refundFee': 5000000, 'onSale': True},
+            {'id': '2e1c52c07437df5a', 'price': 82000000, 'rate': 100, 'claimUntilMs': now + 90 * day, 'refundUntilMs': now + 120 * day, 'refundFee': 2000000, 'onSale': True}]}}
+    q = {'quoteId': '620dff478950efbb', 'keyset': '5828ac20bf88ca80', 'n': 3, 'amount': '240000000', 'payTo': '13Xga1Gh5xqxWbG3JfLEh6Xk35eNhJBQvWtGWEomEteA', 'expiresMs': now + day}
+    o = {'ref': 'c0efc43f288fef1d', 'mintLink': mlink, 'keyset': '5828ac20bf88ca80', 'n': 3, 'createdMs': now}
+    if b == 'quoting': out['orders'] = [dict(o, ref='new-zucf58', state='quoting')]
+    elif b == 'awaiting': out['orders'] = [dict(o, state='awaiting_payment', quote=q)]
+    elif b == 'paid': out['orders'] = [dict(o, state='awaiting_payment', quote=q, payTx='28766c53fb4886217e4d59eb71bac88b76e71605b039dae30f433fed022869b3', received='0')]
+    elif b == 'failed': out['orders'] = [dict(o, state='failed', lastError="can't reach the mint: protocolRequest: dial failed")]
+    if E('MOCK_LEZ', '1') == '1':
+        out['lez'] = {'checkedMs': now, 'accounts': [{'account': '3aJKBytdfQ3xu9qrDj63wwri3iRMKwDN6wMDAh238UiH', 'balance': '91995304'}, {'account': 'H3SfuDZYVhv5TGdDQuYyE9JKUY64h4rhtziHTY6PLS2M', 'balance': '0'}]}
+    else: out['lez'] = {'checkedMs': now, 'accounts': [], 'error': 'No LEZ wallet is open. Open the LEZ App and unlock your wallet.'}
+    return out
+tokens = [] if E('MOCK_TOKENS') == 'none' else [
+    {'index': 0, 'id': '42f1a5773f43', 'mint': 'mint-7m9netsv', 'state': 'held', 'phase': 'claimable', 'claimUntilMs': now + 30 * day, 'refundUntilMs': now + 37 * day, 'price': 80000000, 'refundFee': 5000000},
+    {'index': 1, 'id': '61a49b29692a', 'mint': 'mint-7m9netsv', 'state': 'held', 'phase': 'claimable', 'claimUntilMs': now + 30 * day, 'refundUntilMs': now + 37 * day, 'price': 80000000, 'refundFee': 5000000, 'op': {'op': 'swap', 'state': 'working'}},
+    {'index': 2, 'id': 'a45dcaf37e61', 'mint': 'mint-7m9netsv', 'state': 'held', 'phase': 'refundable', 'claimUntilMs': now - day, 'refundUntilMs': now + 6 * day, 'price': 3000000, 'refundFee': 1000000},
+    {'index': 3, 'id': '1433d2bf1464', 'mint': 'mint-7m9netsv', 'state': 'refunded', 'phase': 'refundable', 'claimUntilMs': now - day, 'refundUntilMs': now + 6 * day, 'price': 3000000, 'refundFee': 1000000, 'op': {'op': 'refund', 'state': 'done', 'refund': {'payout': '9oVY1CP9jYjtwcQ39sEiSuDjzLYWbggAy1yYXgUeKV58'}}}]
+
+if m == 'status': r = status(); r['buy'] = buy()
+elif m == 'tokenList': r = tokens
+elif m == 'mintOpen': r = {'ok': True, 'key': mlink}
+elif m in ('tokenExport', 'tokenShare'): r = {'ok': True, 'link': 'logos-rln-token:1?t=mint-7m9netsv&s=5828ac20bf88ca80&x=Yb3B&c=ihcf'}
 elif m == 'listGifts': r = gifts
 elif m == 'createGift':
     r = {'ok': True, 'gift': {'id': 'new1', 'label': (sys.argv[2][4:] if sys.argv[2].startswith('str:') else sys.argv[2]), 'state': 'open', 'uses': 1, 'claimCount': 0, 'createdMs': now, 'expiresMs': now + 7 * day, 'link': link}}

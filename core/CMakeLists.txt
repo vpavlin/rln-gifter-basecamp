@@ -25,8 +25,6 @@ logos_module(
         src/mint_book.cpp
         src/lez_tx.h
         src/lez_tx.cpp
-        src/http_post.h
-        src/http_post.cpp
     INCLUDE_DIRS src
 )
 
@@ -34,5 +32,3 @@ find_path(SODIUM_INCLUDE_DIR sodium.h REQUIRED)
 find_library(SODIUM_LIBRARY NAMES sodium libsodium REQUIRED)
 target_include_directories(${MODULE_NAME}_module_plugin PRIVATE ${SODIUM_INCLUDE_DIR})
 target_link_libraries(${MODULE_NAME}_module_plugin PRIVATE ${SODIUM_LIBRARY})
-find_package(OpenSSL REQUIRED)
-target_link_libraries(${MODULE_NAME}_module_plugin PRIVATE OpenSSL::SSL OpenSSL::Crypto)

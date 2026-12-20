@@ -44,7 +44,6 @@ static std::string readB64File(const std::string& path) {
     return out;
 }
 
-static json paid(const json& q) { return {{"ok", true}, {"to", q["payTo"]}, {"amount", q["amount"]}, {"blockTimeMs", clockMs}}; }
 
 static json claim(MintBook& m, const std::string& link, const std::string& action) {
     TokenLink t;
@@ -58,8 +57,17 @@ static std::vector<std::string> buy(MintBook& m, TokenWallet& w, const std::stri
     std::vector<std::string> links;
     json p = w.prepare(m.info(), ks, n);
     if (!p.value("ok", false)) { std::fprintf(stderr, "prepare: %s\n", p.dump().c_str()); return links; }
-    json q = m.quote(ks, n)["quote"];
-    json is = m.issue(q["quoteId"], tx, p["request"], paid(q));
+    (void)tx;
+    // A fresh deposit account for this purchase (any valid account id; the mint never reuses one).
+    unsigned char a[32];
+    randombytes_buf(a, sizeof a);
+    leztx::Id id{};
+    std::copy(a, a + 32, id.begin());
+    const std::string dep = leztx::base58(id);
+    m.addDeposit(dep);
+    m.depositActivated(dep, 1);
+    json q = m.quote(ks, n, p["request"])["quote"];
+    json is = m.issue(q["quoteId"], p["request"], 1 + std::stoll(q["amount"].get<std::string>()));
     if (!is.value("ok", false)) { std::fprintf(stderr, "issue: %s\n", is.dump().c_str()); return links; }
     json f = w.finish(is["signed"]);
     if (!f.value("ok", false)) { std::fprintf(stderr, "finish: %s\n", f.dump().c_str()); return links; }
@@ -67,6 +75,8 @@ static std::vector<std::string> buy(MintBook& m, TokenWallet& w, const std::stri
     return links;
 }
 
+static const char* DEP1 = "Dif4y7UTXaUyLXNGZHnAtdHZ46nuri1BZ965RAfuEGe6";
+static const char* DEP2 = "3aJKBytdfQ3xu9qrDj63wwri3iRMKwDN6wMDAh238UiH";
 static std::string txh(int i) { char b[65]; std::snprintf(b, sizeof b, "%064x", i); return b; }
 
 int main(int argc, char** argv) {
@@ -140,34 +150,33 @@ int main(int argc, char** argv) {
         CHECK(ks.value("ok", false), "a keyset");
         const std::string id = ks["keyset"]["id"];
         CHECK(!ks["keyset"].contains("k"), "the keyset's public part has no secret key");
-        CHECK(m.quote(id, 1).contains("error"), "no quote without a payment account");
-        m.setPayTo("Dif4y7UTXaUyLXNGZHnAtdHZ46nuri1BZ965RAfuEGe6");
-
         json p = w.prepare(m.info(), id, 3);
         CHECK(p.value("ok", false) && p["price"] == "240000000", "a request for 3 tokens costs 3 prices");
-        json q = m.quote(id, 3)["quote"];
-        const int64_t amt = std::stoll(q["amount"].get<std::string>());
-        CHECK(amt > 240000000 && amt < 240100000 && q["payTo"] == "Dif4y7UTXaUyLXNGZHnAtdHZ46nuri1BZ965RAfuEGe6", "a quote: 3 prices plus a small tag");
-        CHECK(m.quote(id, 3)["quote"]["amount"] != q["amount"], "another open quote gets another tag");
-        CHECK(m.issue(q["quoteId"], txh(1), p["request"], {{"ok", false}, {"reason", "not on chain"}}).contains("error"), "no tokens without payment");
+        json noDep = m.quote(id, 3, p["request"]);
+        CHECK(noDep.contains("error") && noDep.value("retry", false), "no quote while no payment account is ready (retry)");
+        CHECK(m.addDeposit("not an account").contains("error"), "a deposit must be a LEZ account");
+        CHECK(m.addDeposit(DEP1).value("ok", false) && m.addDeposit(DEP1).contains("error"), "a deposit account, once");
+        CHECK(m.quote(id, 3, p["request"]).value("retry", false), "an activating deposit is not used yet");
+        CHECK(m.depositActivated(DEP1, 1).value("ok", false), "activated (baseline 1)");
         json other = w.prepare(m.info(), id, 2);
-        CHECK(m.issue(q["quoteId"], txh(1), other["request"], paid(q)).contains("error"), "a request for another count than the quote is refused");
-        json wrongTo = paid(q);
-        wrongTo["to"] = "9oVY1CP9jYjtwcQ39sEiSuDjzLYWbggAy1yYXgUeKV58";
-        CHECK(m.issue(q["quoteId"], txh(1), p["request"], wrongTo).contains("error"), "a payment to another account is refused");
-        json wrongAmt = paid(q);
-        wrongAmt["amount"] = "240000000";
-        CHECK(m.issue(q["quoteId"], txh(1), p["request"], wrongAmt).contains("error"), "a payment of another amount (someone else's) is refused");
-        json old = paid(q);
-        old["blockTimeMs"] = clockMs - 3600000;
-        CHECK(m.issue(q["quoteId"], txh(1), p["request"], old)["error"] == "the payment is older than the quote", "a payment older than the quote is refused");
-        json is = m.issue(q["quoteId"], txh(1), p["request"], paid(q));
-        CHECK(is.value("ok", false), "a paid quote is issued");
-        CHECK(m.issue(q["quoteId"], txh(2), p["request"], paid(q)).contains("error"), "one quote, one issue");
-        json q2 = m.quote(id, 2)["quote"];
-        CHECK(m.issue(q2["quoteId"], txh(1), other["request"], paid(q2))["error"] == "this payment has already been used for tokens",
-              "a payment can't be used twice");
-
+        CHECK(m.quote(id, 3, other["request"]).contains("error"), "a quote for another count than its request is refused");
+        CHECK(m.quote(id, 3, "rlnmint-req1.garbage").contains("error"), "a quote needs a token request");
+        json q = m.quote(id, 3, p["request"])["quote"];
+        CHECK(q["amount"] == "240000000" && q["payTo"] == DEP1, "a quote: exactly 3 prices, into its own deposit account");
+        CHECK(m.quote(id, 2, other["request"]).value("retry", false), "one deposit account per quote, never shared");
+        json w0 = m.issue(q["quoteId"], p["request"], 1);
+        CHECK(w0["state"] == "waiting" && w0["received"] == "0", "unpaid: waiting");
+        CHECK(m.issue(q["quoteId"], p["request"], 1 + 239999999)["state"] == "waiting", "short by one unit: waiting");
+        CHECK(m.issue(q["quoteId"], p["request"], -1)["state"] == "waiting", "balance unknown: waiting");
+        CHECK(m.issue(q["quoteId"], other["request"], 1 + 240000000).contains("error"), "another request than the quote's: refused, even when paid");
+        CHECK(m.issue("nope", p["request"], 1 + 240000000).contains("error"), "an unknown quote");
+        json is = m.issue(q["quoteId"], p["request"], 1 + 240000000);
+        CHECK(is.value("ok", false) && is["state"] == "issued", "a paid quote is issued");
+        CHECK(m.deposits("paid").size() == 1, "its deposit account is marked paid (to be swept)");
+        json again = m.issue(q["quoteId"], p["request"], 0);
+        CHECK(again["state"] == "issued" && again["signed"].is_string(), "asked again (a lost answer, after the sweep): signed again");
+        CHECK(m.status(75'000'000)["keysets"][0]["sold"] == 3, "sold counted once");
+        CHECK(m.markSwept(DEP1, txh(9)).value("ok", false) && m.deposits("swept").size() == 1, "swept");
         // Privacy: after issuing, the mint's state holds nothing from the request or its answer.
         const std::string stateAfterIssue = m.dumpState().dump();
         json f = w.finish(is["signed"]);
@@ -216,7 +225,7 @@ int main(int argc, char** argv) {
             json q0 = m.dumpState()["quotes"][0];
             std::string keys;
             for (auto it = q0.begin(); it != q0.end(); ++it) keys += it.key() + ",";
-            CHECK(keys == "amount,createdMs,expiresMs,issuedMs,keyset,n,payTo,quoteId,state,tag,txHash,", "PRIVACY: an issue record is quote + payment only");
+            CHECK(keys == "amount,baseline,createdMs,expiresMs,issuedMs,keyset,n,payTo,quoteId,received,reqHash,state,", "PRIVACY: an issue record is quote + payment + a hash of the request");
         }
 
         json v1 = claim(m, links[0], A1);
@@ -256,6 +265,10 @@ int main(int argc, char** argv) {
             CHECK(m.swap(links[2], w.prepare(m.info(), id, 1)["request"])["error"] == "this token was swapped for another", "a swapped token can't be swapped again");
             const std::string fresh = w.exportLink(sf["tokens"][0])["link"];
             CHECK(fresh != links[2], "the fresh token is a different one");
+            CHECK(!w.list()[0].contains("sharedMs"), "an exported link is not marked shared");
+            json s1 = w.shareLink("0");
+            CHECK(s1.value("link", std::string()) == w.exportLink("0")["link"] && w.list()[0].contains("sharedMs"), "sharing a link records when it was handed out");
+            CHECK(w.shareLink("0")["sharedMs"] == s1["sharedMs"], "sharing it again keeps the first time");
             links[2] = fresh;
 
             // A bearer-link recipient cuts the giver out: imports the link and swaps it with the mint's info.
@@ -278,7 +291,7 @@ int main(int argc, char** argv) {
         // past the claim period
         clockMs += 10 * kMin;
         CHECK(claim(m, links[1], A2)["reason"] == "this token's claim period has ended", "no claim after the claim period");
-        CHECK(m.quote(id, 1).contains("error"), "no sales after the claim period");
+        CHECK(m.quote(id, 1, w.prepare(m.info(), id, 1).value("request", std::string())).contains("error"), "no sales after the claim period");
         CHECK(m.swap(links[1], "x").contains("error"), "no swap after the claim period");
         CHECK(m.refund(links[0], "9oVY1CP9jYjtwcQ39sEiSuDjzLYWbggAy1yYXgUeKV58")["error"] == "this token has already been claimed", "a claimed token can't be refunded");
         CHECK(m.refund(links[1], "not an account").contains("error"), "a refund needs a payout account");
@@ -292,7 +305,11 @@ int main(int argc, char** argv) {
                   st["keysets"][0]["swapped"] == 2 && st["keysets"][0]["outstanding"] == 1 && st["keysets"][0]["phase"] == "refunding",
               "accounting: sold 3, claimed 1, refunded 1, swapped 2, outstanding 1");
         CHECK(st["refundsOwed"].size() == 1 && st["owedTotal"] == "75000000" && st["keysets"][0]["marginPerClaim"] == 5'000'000, "owed refunds and margin");
-        CHECK(m.markRefundPaid(rf["refund"]["id"], txh(9)).value("ok", false) && m.status(0)["refundsOwed"].empty(), "an owed refund marked paid");
+        CHECK(m.refundsDue().size() == 1, "the refund is due for payout");
+        CHECK(m.markRefundSending(rf["refund"]["id"], true).value("ok", false) && m.refundsDue().empty(), "while it is being sent it isn't due again (no double payout)");
+        CHECK(m.markRefundSending(rf["refund"]["id"], false, "not admitted").value("ok", false) && m.refundsDue().size() == 1 &&
+                  m.refundsDue()[0]["lastError"] == "not admitted", "a failed payout is due again, with its error");
+        CHECK(m.markRefundPaid(rf["refund"]["id"], txh(9)).value("ok", false) && m.status(0)["refundsOwed"].empty() && m.refundsDue().empty(), "an owed refund marked paid");
 
         clockMs += 10 * kMin;
         CHECK(m.refund(links[2], "9oVY1CP9jYjtwcQ39sEiSuDjzLYWbggAy1yYXgUeKV58")["error"] == "the refund period for this keyset has ended", "no refund after the refund period");
@@ -304,7 +321,6 @@ int main(int argc, char** argv) {
     {
         MintBook m("", rnd, now);
         m.authType = "mint-test";
-        m.setPayTo("Dif4y7UTXaUyLXNGZHnAtdHZ46nuri1BZ965RAfuEGe6");
         TokenWallet w("", rnd, now);
         const std::string id = m.createKeyset({{"price", 1000}, {"claimMinutes", 60}})["keyset"]["id"];
         json info = m.info();
@@ -333,8 +349,10 @@ int main(int argc, char** argv) {
         // Claimer-made: the claimer prepares, the giver (who pays) only carries blobs, never sees x.
         TokenWallet claimer("", rnd, now);
         json cp = claimer.prepare(m.info(), id, 1);
-        json q = m.quote(id, 1)["quote"];
-        json is = m.issue(q["quoteId"], txh(3), cp["request"], paid(q));
+        m.addDeposit(DEP2);
+        m.depositActivated(DEP2, 1);
+        json q = m.quote(id, 1, cp["request"])["quote"];
+        json is = m.issue(q["quoteId"], cp["request"], 1001);
         CHECK(w.finish(is["signed"]).contains("error"), "the giver can't finish the claimer's request");
         json cf = claimer.finish(is["signed"]);
         CHECK(cf.value("ok", false), "the claimer finishes its own request");
@@ -352,7 +370,6 @@ int main(int argc, char** argv) {
         {
             MintBook m(mp, rnd, now);
             m.authType = "mint-test";
-            m.setPayTo("Dif4y7UTXaUyLXNGZHnAtdHZ46nuri1BZ965RAfuEGe6");
             TokenWallet w(wp, rnd, now);
             id = m.createKeyset({{"price", 1000}, {"claimMinutes", 60}})["keyset"]["id"];
             auto links = buy(m, w, id, 2, txh(5));
@@ -369,9 +386,8 @@ int main(int argc, char** argv) {
         CHECK(claim(m, w.exportLink("0")["link"], A2)["reason"] == "this token has already been claimed", "the spent set survives a restart");
         CHECK(claim(m, w.exportLink("1")["link"], A2)["ok"] == true, "an unspent token is claimable after a restart");
         CHECK(m.status(0)["keysets"][0]["sold"] == 2 && m.status(0)["keysets"][0]["claimed"] == 2, "counters survive a restart");
-        json q3 = m.quote(id, 1)["quote"];
-        CHECK(m.issue(q3["quoteId"], txh(5), w.prepare(m.info(), id, 1)["request"], paid(q3))["error"] == "this payment has already been used for tokens",
-              "the used payment survives a restart");
+        CHECK(m.deposits("paid").size() == 1 && m.quote(id, 1, w.prepare(m.info(), id, 1)["request"]).value("retry", false),
+              "deposit accounts survive a restart, and a used one is never handed out again");
         std::remove(mp.c_str());
         std::remove(wp.c_str());
     }
@@ -394,8 +410,10 @@ int main(int argc, char** argv) {
         std::printf("     token link: %zu characters (%zu without the address hint)\n", s.size(), TokenLink{l.authType, l.keysetId, "", "", "", "", l.x, l.C, 100}.encode().size());
         CHECK(d.payloadHex().size() == 144, "the auth payload is 72 bytes");
         std::string broken = s;
-        broken.replace(broken.find("&c=") + 3, 4, "AAAA");
-        CHECK(!TokenLink::decode(broken, d, why), "a damaged token link is refused");
+        // Cut C short: a corrupted-but-same-length C may still be a valid point (the link has no checksum;
+        // the mint refuses such a token at redeem), so only a wrong length is refused deterministically.
+        broken.erase(broken.find("&c=") + 3, 4);
+        CHECK(!TokenLink::decode(broken, d, why), "a cut-short token link is refused");
         CHECK(!TokenLink::decode("logos-rln-gift:1?t=gift-x&k=00", d, why), "a gift link is not a token link");
     }
 
