@@ -42,12 +42,36 @@ Send it privately: in an end-to-end encrypted chat only the person you are talki
 which in practice ties the gift to their chat identity. Logos Chat can't sign with a chat identity
 today, so a stronger rule ("only chat ID X") needs that first.
 
+## Where it runs best
+
+The gifter needs to be reachable and findable:
+
+- **In Basecamp** it uses the libp2p node Delivery starts (a second node would break Delivery's
+  discovery). That node gets a new peer id and port at every Basecamp start, so a link's address
+  goes stale when Basecamp restarts; the gifter's name still works when discovery does.
+- **Headless** (`startServing {"ownNode": true, "port": 9111, "publicAddr": "/ip4/…/tcp/9111"}`
+  in a logosctl session) it runs its own node with a fixed key and port: links stay valid. This is
+  the dependable way to run a gifter today (a VPS or a home server).
+
 ## Reachability
 
 The claimant's client dials your gifter directly. Behind a home router, forward a port and enter
 your public address in **Give → Your gifter**. The claimant's client
 (`membership_allocation_client_module`) doesn't turn on libp2p's circuit-relay client today, so a
 relay can't stand in for the port forward yet.
+
+## Tested
+
+2026-12-20, logos.test / devnet-0.4-relay, official rln_module 0.20.3, rln_lez_module 6.3.2,
+membership_allocation_module 0.1.3, membership_allocation_client_module 0.3.5, libp2p_module 1.1.2:
+
+- A headless gifter on a VPS (own node, public address) and fresh recipient sessions on another machine.
+- Two claims granted (registry leaves 172 and 173), active 80–180 s after the link was pasted.
+- A second claim with a spent link: "The gifter refused: this gift has already been claimed." Nothing was registered.
+- Reloading the core module while serving: it serves again on the same node and peer id.
+- A link without an address: refused with "no allocator advertises …". The fleet's Kademlia port
+  (30304) was closed on all six logos.test nodes during the test, so nobody could advertise or look
+  up, including the network's own allocator.
 
 ## Build and test
 

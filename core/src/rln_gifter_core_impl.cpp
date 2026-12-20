@@ -234,7 +234,11 @@ static void serveLoop(State d) {
     // 1. A libp2p node. In Basecamp, Delivery brings libp2p_module's node up (its peer discovery
     //    runs there) and a second createNode or start would break it, so the gifter waits for that
     //    node and serves on it. Headless, with no Delivery, "ownNode" makes one with a fixed key.
-    if (settings.value("ownNode", false)) {
+    // A node that is already up (this module was reloaded, or something else made one) is used as it is:
+    // a second createNode is refused, and a second start would crash libp2p_module.
+    json existing = valueOf(p2p.invoke("getNodeInfo", json::array({"PeerId"}), &err, 10000));
+    const bool nodeUp = existing.is_string() && !existing.get<std::string>().empty();
+    if (settings.value("ownNode", false) && !nodeUp) {
         setServing(d, "starting", "");
         json cfg = {{"addrs", json::array({"/ip4/0.0.0.0/tcp/" + std::to_string(settings.value("port", 9111))})},
                     {"transport", "tcp"}, {"privKey", settings.value("privKey", std::string())},
