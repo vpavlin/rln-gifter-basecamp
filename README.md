@@ -58,7 +58,7 @@ The gifter needs to be reachable and findable:
 ## Reachability
 
 The claimant's client dials your gifter directly. Behind a home router, forward a port and enter
-your public address in **Give → Your gifter**. The claimant's client
+your public address under **Give a membership → Show technical details**. The claimant's client
 (`membership_allocation_client_module`) doesn't turn on libp2p's circuit-relay client today, so a
 relay can't stand in for the port forward yet.
 
