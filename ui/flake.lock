@@ -141208,14 +141208,21 @@
         "rln_module": "rln_module"
       },
       "locked": {
-        "path": "../core",
-        "type": "path"
+        "dir": "core",
+        "lastModified": 1797752520,
+        "narHash": "sha256-WSa0hZ7vIOcjWDy+jCwlCbk+OSeSNJKHE1g/voeYt/A=",
+        "owner": "vpavlin",
+        "repo": "rln-gifter-basecamp",
+        "rev": "22278568cc4ec5ebc805d9aef2d718bc6683d322",
+        "type": "github"
       },
       "original": {
-        "path": "../core",
-        "type": "path"
-      },
-      "parent": []
+        "dir": "core",
+        "owner": "vpavlin",
+        "repo": "rln-gifter-basecamp",
+        "rev": "22278568cc4ec5ebc805d9aef2d718bc6683d322",
+        "type": "github"
+      }
     },
     "rln_lez_module": {
       "inputs": {
