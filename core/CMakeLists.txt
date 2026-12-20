@@ -19,6 +19,14 @@ logos_module(
         src/rln_gifter_core_impl.cpp
         src/gift_book.h
         src/gift_book.cpp
+        src/bdhke.h
+        src/bdhke.cpp
+        src/mint_book.h
+        src/mint_book.cpp
+        src/lez_tx.h
+        src/lez_tx.cpp
+        src/http_post.h
+        src/http_post.cpp
     INCLUDE_DIRS src
 )
 
@@ -26,3 +34,5 @@ find_path(SODIUM_INCLUDE_DIR sodium.h REQUIRED)
 find_library(SODIUM_LIBRARY NAMES sodium libsodium REQUIRED)
 target_include_directories(${MODULE_NAME}_module_plugin PRIVATE ${SODIUM_INCLUDE_DIR})
 target_link_libraries(${MODULE_NAME}_module_plugin PRIVATE ${SODIUM_LIBRARY})
+find_package(OpenSSL REQUIRED)
+target_link_libraries(${MODULE_NAME}_module_plugin PRIVATE OpenSSL::SSL OpenSSL::Crypto)

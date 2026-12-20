@@ -1,6 +1,6 @@
 result*
 *.log
-test/
+/test/
 ui/harness/harness
 ui/harness/harness.moc
 ui/harness/shots/

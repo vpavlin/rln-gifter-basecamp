@@ -2,11 +2,11 @@
   "name": "rln_gifter_core",
   "display_name": "RLN Gifter Core",
   "icon": "icon.png",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "core",
   "interface": "universal",
   "category": "system",
-  "description": "Your own RLN membership gifter: runs the official allocator on Basecamp's libp2p node, paid by Basecamp's RLN wallet, and accepts claims that carry one of your gift codes (auth vector gift-<id>). Also redeems gift links from other gifters.",
+  "description": "Your own RLN membership gifter: runs the official allocator on Basecamp's libp2p node, paid by Basecamp's RLN wallet, and accepts claims that carry one of your gift codes (auth vector gift-<id>). Also redeems gift links from other gifters. Prototype mint mode: sells memberships as blind-signed bearer tokens (auth vector mint-<id>).",
   "main": "rln_gifter_core_plugin",
   "dependencies": [
     "libp2p_module",
@@ -16,7 +16,7 @@
   ],
   "nix": {
     "packages": {
-      "build": ["libsodium"],
+      "build": ["libsodium", "openssl"],
       "runtime": ["libsodium"]
     },
     "external_libraries": [],

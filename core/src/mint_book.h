@@ -1,0 +1,125 @@
+#pragma once
+// Mint mode (prototype): sell RLN memberships as blind-signed bearer tokens. Plain C++ and
+// libsodium, no module code; tested in test/mint_test.cpp.
+//
+// MintBook is the mint: keysets, quotes, issuing blind signatures for paid quotes, and the spent
+// set it checks when a token is claimed (through the allocator's auth vector "mint-<id>"), swapped
+// or refunded. TokenWallet is the buyer's (or claimer's) side: it blinds token secrets, checks the
+// mint's proofs, unblinds, keeps the tokens and makes links.
+//
+// Privacy: the mint signs blinded points it can't link to the tokens later shown to it. It keeps no
+// blinded point, signature or token secret from an issue; a spent token is recorded by
+// SHA-256(x), a value it has never seen at issue time. Expiry is per keyset, never per token.
+
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <nlohmann/json.hpp>
+
+#include "bdhke.h"
+
+namespace mint {
+
+using json = nlohmann::json;
+using Random = std::function<void(unsigned char*, size_t)>;
+using Clock = std::function<int64_t()>;
+
+constexpr const char* kScheme = "rln-mint-bdhke";
+
+struct MintBook {
+    // path: the mint's state (JSON, mode 0600). Empty = memory only (tests).
+    MintBook(std::string path, Random random, Clock nowMs);
+
+    std::string authType = "mint-test";   // "mint-<mint id>"
+    bool paused = false;
+
+    // A new keyset. o: {"price" (units per membership), "rate" (100..600), "claimUntilMs" | "claimMinutes",
+    // "refundMinutes" (after claimUntil), "refundFee" (units kept from a refund)}. -> {"ok", "keyset": public part}.
+    json createKeyset(const json& o);
+    // What buyers need: {"mint", "payTo", "keysets": [{id, K, price, rate, claimUntilMs, refundUntilMs, refundFee}]}.
+    json info() const;
+    void setPayTo(const std::string& account);   // LEZ account the purchases are paid to (base58)
+    std::string payTo() const;
+
+    // -> {"ok", "quote": {quoteId, keyset, n, amount, payTo, expiresMs}}. amount = n·price + a small
+    // tag unique among open quotes; the payment must be exactly that.
+    json quote(const std::string& keysetId, int64_t n);
+    // Before the payment is checked: what to check. -> {"ok", "payTo", "amount", "txHash"} or {"error"}.
+    json issueCheck(const std::string& quoteId, const std::string& txHash, const std::string& requestBlob) const;
+    // payment: what the chain says about txHash (the module reads it): {"ok": true, "to" (account),
+    // "amount" (decimal), "blockTimeMs"}, or {"ok": false, "reason"}. It must pay payTo exactly the
+    // quote's amount, no earlier than the quote.
+    // -> {"ok", "signed": blob, "n"} or {"error"}.
+    json issue(const std::string& quoteId, const std::string& txHash, const std::string& requestBlob, const json& payment);
+
+    // The allocator's auth question. request: {"auth_type", "payload_hex", "action_hex", ...}.
+    json verify(const json& request);
+    // A token (its link) for a fresh one in the same keyset: {"ok", "signed"} or {"error"}.
+    json swap(const std::string& tokenLink, const std::string& requestBlob);
+    // A token back for a refund (only in its keyset's refund window). -> {"ok", "refund": {...}} or {"error"}.
+    json refund(const std::string& tokenLink, const std::string& payoutAccount);
+    json markRefundPaid(const std::string& refundId, const std::string& txHash);
+
+    // Accounting: per keyset sold/claimed/refunded/swapped/outstanding, owed refunds.
+    json status(int64_t approxCostPerMembership) const;
+    // The whole persisted state, for the privacy test.
+    json dumpState() const;
+
+    static std::string sha256Hex(const std::string& bytes);
+
+private:
+    json* keyset(const std::string& id);
+    const json* keyset(const std::string& id) const;
+    json checkToken(const std::string& tokenLink, std::string& nullifier, json*& ks, const char* use);
+    json signRequest(const json& ks, const std::string& requestBlob, int64_t expectN, std::string& why) const;
+    void bump(const std::string& keysetId, const char* counter, int64_t by);
+    void save() const;
+    std::string path_;
+    Random random_;
+    Clock now_;
+    mutable std::recursive_mutex m_;
+    json st_;   // {"v", "payTo", "paused", "keysets", "quotes", "usedTx", "spent", "refunds", "counters"}
+};
+
+// A token as a link: logos-rln-token:1?t=mint-<id>&s=<keyset>&x=<b64>&c=<b64>[&rate=][&r=&c2=][&p=&a=]
+struct TokenLink {
+    std::string authType, keysetId, registry, config, peer, addr;
+    bdhke::Secret x{};
+    bdhke::Point C{};
+    int64_t rate = 100;
+    std::string encode() const;
+    static bool decode(const std::string& s, TokenLink& out, std::string& why);
+    // The allocator auth payload: keyset id (8 bytes) ‖ x ‖ C, hex.
+    std::string payloadHex() const;
+};
+
+struct TokenWallet {
+    TokenWallet(std::string path, Random random, Clock nowMs);
+
+    // mintInfo: MintBook::info() (plus optional "peer"/"addr" hints). -> {"ok", "request": blob, "ref", "n", "price", "payTo"}.
+    json prepare(const json& mintInfo, const std::string& keysetId, int64_t n);
+    // The mint's answer: check every proof against the published key, unblind, keep. -> {"ok", "tokens": [ids]}.
+    json finish(const std::string& signedBlob);
+    // A request for a fresh token in place of one held (id or index): {"ok", "request", "link"} for MintBook::swap.
+    json swapPrepare(const std::string& idOrIndex);
+    json list() const;   // without secrets: id, mint, keyset, state, claim/refund windows
+    json exportLink(const std::string& idOrIndex) const;
+    json importLink(const std::string& link);
+    json setState(const std::string& idOrIndex, const std::string& state);
+
+private:
+    long find(const std::string& idOrIndex) const;
+    void save() const;
+    std::string path_;
+    Random random_;
+    Clock now_;
+    mutable std::recursive_mutex m_;
+    json st_;   // {"pending": [...], "tokens": [...]}
+};
+
+// The keyset id: 16 hex of SHA-256 over K and its terms, so a published id pins the key (a buyer
+// checks it; a mint can't hand one buyer a different K under the same id).
+std::string keysetId(const bdhke::Point& K, int64_t price, int64_t rate, int64_t claimUntilMs, int64_t refundUntilMs, int64_t refundFee);
+
+}  // namespace mint

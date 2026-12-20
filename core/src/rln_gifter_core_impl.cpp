@@ -1,5 +1,8 @@
 #include "rln_gifter_core_impl.h"
 #include "gift_book.h"
+#include "http_post.h"
+#include "lez_tx.h"
+#include "mint_book.h"
 
 #include "logos_lp_client.h"
 
@@ -10,6 +13,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -106,7 +110,10 @@ std::string randomBase32(size_t n) {
 // -> the gifter's reason alone, or "" when it isn't a refusal.
 std::string refusalOf(const std::string& msg) {
     static const char* reasons[] = {"this gift has already been claimed", "this gift has expired", "this gift was revoked",
-                                    "unknown gift code", "this gifter is paused", "not a gift code"};
+                                    "unknown gift code", "this gifter is paused", "not a gift code",
+                                    "this token has already been claimed", "this token was refunded", "this token was swapped for another",
+                                    "this token's claim period has ended", "not a valid mint token", "unknown token keyset",
+                                    "this mint is paused", "not a mint token"};
     for (const char* r : reasons)
         if (msg.find(r) != std::string::npos) return r;
     return "";
@@ -115,7 +122,7 @@ std::string refusalOf(const std::string& msg) {
 // Make a refusal or failure readable: the gifter's reason, or the message without its prefixes.
 std::string tidy(const std::string& msg) {
     const std::string r = refusalOf(msg);
-    if (!r.empty()) return "The gifter refused: " + r + ".";
+    if (!r.empty()) return (r.find("token") != std::string::npos || r.find("mint") != std::string::npos ? "The mint refused: " : "The gifter refused: ") + r + ".";
     std::string s = msg;
     const size_t before = s.find("; before that:");
     if (before != std::string::npos) s = s.substr(0, before);
@@ -132,6 +139,8 @@ struct GifterState {
     std::string dir;
     json settings;                       // gifter.json: id, autostart, ownNode, port, publicAddr, rate, privKey
     std::unique_ptr<gifter::GiftBook> book;
+    std::unique_ptr<mint::MintBook> mint;        // mint mode: this Basecamp sells tokens
+    std::unique_ptr<mint::TokenWallet> tokens;   // tokens this Basecamp bought or received
 
     // What the view shows.
     json serving = {{"state", "stopped"}};
@@ -140,6 +149,7 @@ struct GifterState {
     bool servingThread = false, walletBusy = false, redeemBusy = false, autostartTried = false;
 
     std::string authType() const { return "gift-" + settings.value("id", std::string()); }
+    std::string mintAuthType() const { return "mint-" + settings.value("mintId", std::string()); }
     std::string settingsPath() const { return dir + "/gifter.json"; }
     void saveSettings() { if (!dir.empty()) writeJson(settingsPath(), settings); }
 
@@ -181,10 +191,18 @@ static void open(const State& d, const std::string& dataDir) {
         d->settings["id"] = randomBase32(8);
         d->saveSettings();
     }
+    if (!d->settings.contains("mintId")) {
+        d->settings["mintId"] = randomBase32(8);
+        d->saveSettings();
+    }
     d->book = std::make_unique<gifter::GiftBook>(
         d->dir.empty() ? std::string() : d->dir + "/gifts.json",
         [](unsigned char* p, size_t n) { randombytes_buf(p, n); }, nowMs);
     d->book->authType = d->authType();
+    auto rnd = [](unsigned char* p, size_t n) { randombytes_buf(p, n); };
+    d->mint = std::make_unique<mint::MintBook>(d->dir.empty() ? std::string() : d->dir + "/mint.json", rnd, nowMs);
+    d->mint->authType = d->mintAuthType();
+    d->tokens = std::make_unique<mint::TokenWallet>(d->dir.empty() ? std::string() : d->dir + "/tokens.json", rnd, nowMs);
     std::fprintf(stderr, "[gifter] opened %s, auth type %s, %zu gift(s)\n", d->dir.c_str(), d->authType().c_str(), d->book->list().size());
 }
 
@@ -273,7 +291,8 @@ static void serveLoop(State d) {
     auto serve = [&]() -> bool {
         json args = {{"config", kRegistryConfig}, {"maxRateLimit", settings.value("rate", 100)}, {"advertise", true},
                      {"consumedNullifiersPath", d->dir + "/nullifiers.json"},
-                     {"authVerifiers", {{d->authType(), {{"module", kSelf}, {"config", json::object()}}}}}};
+                     {"authVerifiers", {{d->authType(), {{"module", kSelf}, {"config", json::object()}}},
+                                        {d->mintAuthType(), {{"module", kSelf}, {"config", json::object()}}}}}};
         if (settings.contains("publicAddr") && settings["publicAddr"].is_string() && !settings["publicAddr"].get<std::string>().empty())
             args["advertiseAddrs"] = json::array({settings["publicAddr"]});
         json r = alloc.invoke("serve", json::array({args.dump()}), &err, 60000);
@@ -422,6 +441,7 @@ std::string RlnGifterCoreImpl::verify_auth(const std::string& requestJson) {
     open(d, instancePersistencePath());
     json req = json::parse(requestJson, nullptr, false);
     if (req.is_string()) req = json::parse(req.get<std::string>(), nullptr, false);
+    if (req.is_object() && req.value("auth_type", std::string()) == d->mintAuthType()) return d->mint->verify(req).dump();
     return d->book->verify(req).dump();
 }
 
@@ -450,6 +470,11 @@ std::string RlnGifterCoreImpl::refreshWallet() {
             if (b.is_object() && b.contains("balance")) {
                 out["account"] = b.value("account", std::string());
                 out["balance"] = b["balance"];
+                leztx::Id acct{};
+                if (d->mint && d->mint->payTo().empty() && leztx::parseAccount(b.value("account", std::string()), acct)) {
+                    d->mint->setPayTo(leztx::base58(acct));
+                    std::fprintf(stderr, "[mint] purchases are paid to the RLN wallet's account %s\n", leztx::base58(acct).c_str());
+                }
                 try {
                     const long long bal = std::stoll(b["balance"].get<std::string>());
                     out["affordable"] = bal / kApproxCost;
@@ -468,12 +493,23 @@ std::string RlnGifterCoreImpl::refreshWallet() {
 std::string RlnGifterCoreImpl::redeem(const std::string& linkText) {
     State d = this->d->s;
     open(d, instancePersistencePath());
-    gifter::GiftLink link;
+    // A gift link or a mint token link: both name an auth type and carry its payload.
+    struct Claim { std::string authType, code, registry, peer, addr; int64_t rate = 100; };
+    Claim link;
     std::string why;
-    if (!gifter::GiftLink::decode(linkText, link, why)) return json{{"error", why}}.dump();
+    gifter::GiftLink gl;
+    mint::TokenLink tl;
+    if (linkText.find("logos-rln-token:1?") != std::string::npos) {
+        if (!mint::TokenLink::decode(linkText, tl, why)) return json{{"error", why}}.dump();
+        link = {tl.authType, tl.payloadHex(), tl.registry.empty() ? std::string(kRegistryId) : tl.registry, tl.peer, tl.addr, tl.rate};
+    } else {
+        if (!gifter::GiftLink::decode(linkText, gl, why)) return json{{"error", why}}.dump();
+        link = {gl.authType, gl.code, gl.registry, gl.peer, gl.addr, gl.rate};
+    }
     std::lock_guard<std::recursive_mutex> l(d->m);
     if (d->redeemBusy) return json{{"error", "a claim is already running"}, {"redeem", d->redeem}}.dump();
     if (link.authType == d->authType()) return json{{"error", "this is one of your own gifts; send it to someone else"}}.dump();
+    if (link.authType == d->mintAuthType()) return json{{"error", "this token is from your own mint; send it to someone else"}}.dump();
     d->redeemBusy = true;
     d->redeem = {{"state", "asking"}, {"stage", "keystore"}, {"startedMs", nowMs()}, {"gifter", link.authType}};
     d->spawn([d, link] {
@@ -577,6 +613,191 @@ std::string RlnGifterCoreImpl::status() {
               {"counts", d->book->counts()}, {"paused", d->book->paused},
               {"authType", d->authType()}, {"registry", kRegistryId}, {"config", kRegistryConfig},
               {"rate", d->settings.value("rate", 100)}, {"ownNode", d->settings.value("ownNode", false)},
-              {"publicAddr", d->settings.value("publicAddr", std::string())}};
+              {"publicAddr", d->settings.value("publicAddr", std::string())},
+              {"mint", d->mint->status(kApproxCost)}, {"tokens", d->tokens->list().size()}};
     return s.dump();
+}
+
+// ---- mint mode (prototype) ----------------------------------------------------------------------
+// Purchases travel as pasted text blobs for now (see README "Mint mode"). The mint checks a payment
+// by reading the LEZ sequencer itself (getTransaction + getBlock), not through rln_lez_module, which
+// can only send registrations.
+
+namespace {
+
+// The sequencer to read payments from: the mint's setting, else the RLN wallet's config
+// (LEE_WALLET_HOME_DIR/wallet_config.json, the file rln_lez_module reads), else the public testnet.
+std::string sequencerUrl(const json& settings) {
+    if (settings.contains("sequencer") && settings["sequencer"].is_string() && !settings["sequencer"].get<std::string>().empty())
+        return settings["sequencer"];
+    const char* home = std::getenv("LEE_WALLET_HOME_DIR");
+    if (home && *home) {
+        json c = readJson(std::string(home) + "/wallet_config.json");
+        for (const char* ptr : {"/sequencer/sequencer_addr", "/sequencers/0/sequencer_addr", "/sequencer_addr"}) {
+            const json::json_pointer jp(ptr);
+            if (c.contains(jp) && c[jp].is_string() && !c[jp].get<std::string>().empty()) return c[jp];
+        }
+    }
+    return "https://testnet.lez.logos.co/";
+}
+
+json rpc(const std::string& url, const std::string& method, const json& params, std::string& error) {
+    std::string reply;
+    const json body = {{"jsonrpc", "2.0"}, {"id", 1}, {"method", method}, {"params", params}};
+    if (!httppost::post(url, body.dump(), reply, error)) return json();
+    json r = json::parse(reply, nullptr, false);
+    if (!r.is_object()) { error = "the sequencer's reply is not JSON"; return json(); }
+    if (r.contains("error")) { error = "RPC error " + r["error"].dump(); return json(); }
+    return r.contains("result") ? r["result"] : json();
+}
+
+bool fromStdB64(const std::string& s, std::string& out) {
+    out.assign(s.size(), '\0');
+    size_t got = 0;
+    if (sodium_base642bin(reinterpret_cast<unsigned char*>(out.data()), out.size(), s.data(), s.size(), nullptr, &got, nullptr,
+                          sodium_base64_VARIANT_ORIGINAL) != 0)
+        return false;
+    out.resize(got);
+    return true;
+}
+
+// What the chain says about a payment: {"ok", "to", "amount", "from", "block", "blockTimeMs", "bedrock"} or {"ok": false, "reason"}.
+json readPayment(const std::string& url, const std::string& txHash) {
+    std::string err;
+    json r = rpc(url, "getTransaction", json::array({txHash}), err);
+    if (!err.empty()) return {{"ok", false}, {"reason", "can't read the chain (" + url + "): " + err}};
+    if (r.is_null()) return {{"ok", false}, {"reason", "the payment is not on chain yet; try again in a minute"}};
+    if (!r.is_array() || r.size() != 2 || !r[0].is_string() || !r[1].is_number_unsigned())
+        return {{"ok", false}, {"reason", "unexpected getTransaction reply"}};
+    std::string tx, block;
+    if (!fromStdB64(r[0], tx)) return {{"ok", false}, {"reason", "the transaction is not base64"}};
+    if (leztx::txHash(tx) != txHash) return {{"ok", false}, {"reason", "the sequencer returned another transaction than asked for"}};
+    const leztx::Transfer t = leztx::readTransfer(tx);
+    if (!t.ok) return {{"ok", false}, {"reason", t.why}};
+    const uint64_t height = r[1].get<uint64_t>();
+    json b = rpc(url, "getBlock", json::array({height}), err);
+    if (!err.empty() || !b.is_string() || !fromStdB64(b.get<std::string>(), block))
+        return {{"ok", false}, {"reason", "can't read block " + std::to_string(height) + (err.empty() ? "" : ": " + err)}};
+    const leztx::Inclusion in = leztx::readInclusion(block, tx);
+    if (!in.found || !in.success) return {{"ok", false}, {"reason", in.why.empty() ? "the payment didn't execute" : in.why}};
+    static const char* status[] = {"pending", "safe", "finalized"};
+    return {{"ok", true}, {"to", leztx::base58(t.to)}, {"from", leztx::base58(t.from)}, {"amount", std::to_string(t.amount)},
+            {"block", height}, {"blockTimeMs", in.timestampMs}, {"bedrock", in.status >= 0 && in.status < 3 ? status[in.status] : "?"}};
+}
+
+}  // namespace
+
+std::string RlnGifterCoreImpl::mintCreateKeyset(const std::string& optionsJson) {
+    State d = this->d->s;
+    open(d, instancePersistencePath());
+    json o = json::parse(optionsJson.empty() ? "{}" : optionsJson, nullptr, false);
+    if (o.is_string()) o = json::parse(o.get<std::string>(), nullptr, false);
+    return d->mint->createKeyset(o).dump();
+}
+
+std::string RlnGifterCoreImpl::mintInfo() {
+    State d = this->d->s;
+    open(d, instancePersistencePath());
+    std::lock_guard<std::recursive_mutex> l(d->m);
+    json info = d->mint->info();
+    // Where to claim: the allocator's address, as in gift links.
+    const std::string addr = d->settings.value("publicAddr", d->serving.value("detectedAddr", std::string()));
+    if (!addr.empty() && d->serving.contains("peerId")) { info["peer"] = d->serving["peerId"]; info["addr"] = addr; }
+    info["rate"] = d->settings.value("rate", 100);
+    return info.dump();
+}
+
+std::string RlnGifterCoreImpl::mintSetPayTo(const std::string& account) {
+    State d = this->d->s;
+    open(d, instancePersistencePath());
+    leztx::Id acct{};
+    if (account.empty()) {
+        d->mint->setPayTo("");
+        refreshWallet();
+        return json{{"ok", true}, {"note", "The RLN wallet's account is used (read in the background)."}}.dump();
+    }
+    if (!leztx::parseAccount(account, acct)) return json{{"error", "a LEZ account id (base58, optionally Public/…)"}}.dump();
+    d->mint->setPayTo(leztx::base58(acct));
+    return json{{"ok", true}, {"payTo", leztx::base58(acct)}}.dump();
+}
+
+std::string RlnGifterCoreImpl::mintQuote(const std::string& keysetId, const std::string& n) {
+    State d = this->d->s;
+    open(d, instancePersistencePath());
+    int64_t count = 0;
+    try { count = std::stoll(n); } catch (...) { return json{{"error", "n: a whole number"}}.dump(); }
+    return d->mint->quote(keysetId, count).dump();
+}
+
+std::string RlnGifterCoreImpl::mintIssue(const std::string& quoteId, const std::string& txHash, const std::string& request) {
+    State d = this->d->s;
+    open(d, instancePersistencePath());
+    json c = d->mint->issueCheck(quoteId, txHash, request);
+    if (!c.value("ok", false)) return c.dump();
+    std::string url;
+    { std::lock_guard<std::recursive_mutex> l(d->m); url = sequencerUrl(d->settings); }
+    // A blocking read of two JSON-RPC calls (≤ 15 s each), outside the state lock.
+    json pay = readPayment(url, c["txHash"]);
+    std::fprintf(stderr, "[mint] payment %s: %s\n", c["txHash"].get<std::string>().c_str(), pay.dump().c_str());
+    json r = d->mint->issue(quoteId, txHash, request, pay);
+    if (r.value("ok", false)) r["payment"] = pay;
+    return r.dump();
+}
+
+std::string RlnGifterCoreImpl::mintSwap(const std::string& tokenLink, const std::string& request) {
+    State d = this->d->s;
+    open(d, instancePersistencePath());
+    return d->mint->swap(tokenLink, request).dump();
+}
+
+std::string RlnGifterCoreImpl::mintRefund(const std::string& tokenLink, const std::string& payoutAccount) {
+    State d = this->d->s;
+    open(d, instancePersistencePath());
+    return d->mint->refund(tokenLink, payoutAccount).dump();
+}
+
+std::string RlnGifterCoreImpl::mintRefundPaid(const std::string& refundId, const std::string& txHash) {
+    State d = this->d->s;
+    open(d, instancePersistencePath());
+    return d->mint->markRefundPaid(refundId, txHash).dump();
+}
+
+std::string RlnGifterCoreImpl::tokenPrepare(const std::string& mintInfoJson, const std::string& keysetId, const std::string& n) {
+    State d = this->d->s;
+    open(d, instancePersistencePath());
+    json info = json::parse(mintInfoJson, nullptr, false);
+    if (info.is_string()) info = json::parse(info.get<std::string>(), nullptr, false);
+    int64_t count = 0;
+    try { count = std::stoll(n); } catch (...) { return json{{"error", "n: a whole number"}}.dump(); }
+    return d->tokens->prepare(info, keysetId, count).dump();
+}
+
+std::string RlnGifterCoreImpl::tokenFinish(const std::string& signedBlob) {
+    State d = this->d->s;
+    open(d, instancePersistencePath());
+    return d->tokens->finish(signedBlob).dump();
+}
+
+std::string RlnGifterCoreImpl::tokenList() {
+    State d = this->d->s;
+    open(d, instancePersistencePath());
+    return d->tokens->list().dump();
+}
+
+std::string RlnGifterCoreImpl::tokenExport(const std::string& idOrIndex) {
+    State d = this->d->s;
+    open(d, instancePersistencePath());
+    return d->tokens->exportLink(idOrIndex).dump();
+}
+
+std::string RlnGifterCoreImpl::tokenImport(const std::string& link) {
+    State d = this->d->s;
+    open(d, instancePersistencePath());
+    return d->tokens->importLink(link).dump();
+}
+
+std::string RlnGifterCoreImpl::tokenSwapPrepare(const std::string& idOrIndex) {
+    State d = this->d->s;
+    open(d, instancePersistencePath());
+    return d->tokens->swapPrepare(idOrIndex).dump();
 }
