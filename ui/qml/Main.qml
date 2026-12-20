@@ -921,7 +921,7 @@ Item {
                             horizontalAlignment: Text.AlignHCenter
                             text: root.alreadyMember
                                 ? qsTr("You could already send messages, so this gift wasn't used. Pass the link on to someone who needs it.")
-                                : qsTr("One last step: restart Basecamp. Chat and your other apps pick up the new membership when they start again.")
+                                : qsTr("One last step: restart Basecamp. Chat and your other apps pick up the new membership when they start again. In Chat, start a new conversation with the person who sent the gift: chats from before the restart can only be read.")
                         }
                         LogosButton {
                             Layout.alignment: Qt.AlignHCenter
