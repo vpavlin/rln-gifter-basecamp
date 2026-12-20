@@ -47,8 +47,10 @@ today, so a stronger rule ("only chat ID X") needs that first.
 The gifter needs to be reachable and findable:
 
 - **In Basecamp** it uses the libp2p node Delivery starts (a second node would break Delivery's
-  discovery). That node gets a new peer id and port at every Basecamp start, so a link's address
-  goes stale when Basecamp restarts; the gifter's name still works when discovery does.
+  discovery). That node listens on 127.0.0.1 only and gets a new peer id and port at every
+  Basecamp start, so others can't reach it. Until that changes, start Basecamp with
+  `LIBP2P_MODULE_CONFIG='{"addrs":["/ip4/0.0.0.0/tcp/9112"],"privKey":"08021220<64 hex>"}'`
+  (a public listen address and a fixed key) and set the public address in the gifter.
 - **Headless** (`startServing {"ownNode": true, "port": 9111, "publicAddr": "/ip4/…/tcp/9111"}`
   in a logosctl session) it runs its own node with a fixed key and port: links stay valid. This is
   the dependable way to run a gifter today (a VPS or a home server).
@@ -72,6 +74,17 @@ membership_allocation_module 0.1.3, membership_allocation_client_module 0.3.5, l
 - A link without an address: refused with "no allocator advertises …". The fleet's Kademlia port
   (30304) was closed on all six logos.test nodes during the test, so nobody could advertise or look
   up, including the network's own allocator.
+
+Chat (chat_module 0.4.1, delivery_module 0.4.2), same day:
+
+- A (membership + gifter) sent a DM with a gift link to B (no membership, empty wallet). B received it.
+- B's reply before claiming didn't arrive, though Chat reported it as sent.
+- B claimed the link from the DM: active in about a minute (leaf 175).
+- After a restart B could send, in a NEW conversation (Chat 0.4.1 keeps earlier ones read-only).
+  Messages then flowed both ways.
+
+Full report with screenshots and the issues found:
+https://data.vpavlin.xyz/reviews/rln-gifter-2026-12-20/
 
 ## Build and test
 
