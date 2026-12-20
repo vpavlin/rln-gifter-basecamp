@@ -101,6 +101,27 @@ std::string randomBase32(size_t n) {
     return s;
 }
 
+// A gifter's refusal (from our GiftBook's reasons) as rln_module or the allocator passes it on, e.g.
+// "allocation_failed: this gift has already been claimed; before that: discovery not joined: …".
+// -> the gifter's reason alone, or "" when it isn't a refusal.
+std::string refusalOf(const std::string& msg) {
+    static const char* reasons[] = {"this gift has already been claimed", "this gift has expired", "this gift was revoked",
+                                    "unknown gift code", "this gifter is paused", "not a gift code"};
+    for (const char* r : reasons)
+        if (msg.find(r) != std::string::npos) return r;
+    return "";
+}
+
+// Make a refusal or failure readable: the gifter's reason, or the message without its prefixes.
+std::string tidy(const std::string& msg) {
+    const std::string r = refusalOf(msg);
+    if (!r.empty()) return "The gifter refused: " + r + ".";
+    std::string s = msg;
+    const size_t before = s.find("; before that:");
+    if (before != std::string::npos) s = s.substr(0, before);
+    return s;
+}
+
 }  // namespace
 
 struct GifterState {
@@ -496,10 +517,9 @@ std::string RlnGifterCoreImpl::redeem(const std::string& linkText) {
             const bool unanswered = !r.is_object() && err.code == "timeout";
             if (!unanswered && (!r.is_object() || r.contains("error"))) {
                 const std::string msg = errorText(r, err, "rln_module");
-                const bool refused = msg.find("refused") != std::string::npos || msg.find("already been claimed") != std::string::npos ||
-                                     msg.find("expired") != std::string::npos || msg.find("revoked") != std::string::npos ||
-                                     msg.find("unknown gift") != std::string::npos;
-                finish(refused ? "refused" : "failed", msg, r.is_object() ? r : json::object());
+                json extra = r.is_object() ? r : json::object();
+                extra["detail"] = msg;
+                finish(refusalOf(msg).empty() ? "failed" : "refused", tidy(msg), extra);
                 return;
             }
         }
@@ -518,7 +538,8 @@ std::string RlnGifterCoreImpl::redeem(const std::string& linkText) {
                     if (!d->nap(3000)) return;
                     continue;
                 }
-                finish("failed", fr, st);
+                st["detail"] = fr;
+                finish(refusalOf(fr).empty() ? "failed" : "refused", tidy(fr), st);
                 return;
             }
             if (!d->nap(3000)) return;
