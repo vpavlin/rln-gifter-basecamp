@@ -2,7 +2,7 @@
   "name": "rln_gifter_core",
   "display_name": "RLN Gifter Core",
   "icon": "icon.png",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "type": "core",
   "interface": "universal",
   "category": "system",
@@ -10,9 +10,11 @@
   "main": "rln_gifter_core_plugin",
   "dependencies": [
     "libp2p_module",
-    "membership_allocation_module",
     "rln_module",
     "rln_lez_module"
+  ],
+  "optional_dependencies": [
+    "membership_allocation_module"
   ],
   "nix": {
     "packages": {
