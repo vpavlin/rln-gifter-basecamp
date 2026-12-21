@@ -42,6 +42,13 @@ public:
 class Bridge : public QObject {
   Q_OBJECT
 public:
+  // Basecamp's intent surface: a test raises intentRequested, the view answers with respond.
+  Q_INVOKABLE void respond(const QString& id, bool ok, const QVariant& data, const QString& error) {
+    fprintf(stderr, "RESPOND %s ok=%d error=%s data=%s\n", qPrintable(id), ok, qPrintable(error), qPrintable(QJsonDocument::fromVariant(data).toJson(QJsonDocument::Compact)));
+  }
+signals:
+  void intentRequested(const QString& requestId, const QString& intent, const QVariant& params, const QString& requesterName);
+public:
   QString ctl;
   QWindow* win = nullptr;
   // A mouse drag in window coordinates, in a few steps, as a person would (for the Reframe boxes).
@@ -121,9 +128,12 @@ int main(int argc, char** argv) {
       if (!f.open(QIODevice::ReadOnly)) return;
       if (f.size() < cmdPos) cmdPos = 0;
       f.seek(cmdPos);
-      while (f.canReadLine()) {
-        const QString line = QString::fromUtf8(f.readLine()).trimmed();
-        cmdPos = f.pos();
+      const QByteArray chunk = f.readAll();
+      const int end = chunk.lastIndexOf('\n');
+      if (end < 0) return;
+      cmdPos += end + 1;
+      for (const QByteArray& raw : chunk.left(end).split('\n')) {
+        const QString line = QString::fromUtf8(raw).trimmed();
         if (line.isEmpty()) continue;
         QQmlExpression ex(QQmlEngine::contextForObject(v.rootObject()), v.rootObject(), line);
         const QVariant r = ex.evaluate();

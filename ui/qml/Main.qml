@@ -125,7 +125,50 @@ Item {
     readonly property var shownTokens: tokens.filter(function (t) { return t.state !== "swapped" }).reverse()
     readonly property bool onBuyTab: tabs.currentIndex === 2
 
-    function isClaimLink(t) { return t.indexOf("logos-rln-gift:") >= 0 || t.indexOf("logos-rln-token:") >= 0 }
+    function isClaimLink(t) { return t.indexOf("logos-rln-gift:") >= 0 || t.indexOf("logos-rln-token:") >= 0 || t.indexOf(root.claimIntentPrefix) >= 0 }
+
+    // ---- the rln.gift.claim intent ----
+    // A link is shared as a Basecamp intent link, so Chat (and anything else that
+    // shows basecamp:// links) can open it here: Basecamp asks the person which app
+    // should claim it, switches to this view and hands over {link}. The bare
+    // logos-rln-gift:/logos-rln-token: link is still accepted everywhere.
+    readonly property string claimIntentPrefix: "basecamp://intent/rln.gift.claim?p="
+    function claimIntentLink(link) {
+        var b = Qt.btoa(JSON.stringify({ link: link }))
+        return root.claimIntentPrefix + b.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+    }
+    // The bare link inside a claim intent link (or the text as it is).
+    function unwrapClaimLink(t) {
+        var m = /basecamp:\/\/intent\/rln\.gift\.claim\?p=([A-Za-z0-9_-]+)/.exec(String(t || ""))
+        if (!m) return t
+        var b = m[1].replace(/-/g, "+").replace(/_/g, "/")
+        while (b.length % 4) b += "="
+        try {
+            var v = JSON.parse(Qt.atob(b))
+            if (v && typeof v.link === "string" && (v.link.indexOf("logos-rln-gift:") >= 0 || v.link.indexOf("logos-rln-token:") >= 0)) return v.link
+        } catch (e) {}
+        return t
+    }
+    function onClaimIntent(requestId, params) {
+        var link = params && typeof params.link === "string" ? root.unwrapClaimLink(params.link) : ""
+        if (link.indexOf("logos-rln-gift:") < 0 && link.indexOf("logos-rln-token:") < 0) {
+            logos.respond(requestId, false, {}, "bad_request")
+            return
+        }
+        tabs.currentIndex = 1
+        linkArea.text = link
+        root.claim()
+        // A hand-off: the claim takes minutes and shows here, so the request is
+        // answered once it has started rather than when it ends.
+        logos.respond(requestId, true, { started: true }, "")
+    }
+    Connections {
+        target: typeof logos !== "undefined" ? logos : null
+        ignoreUnknownSignals: true
+        function onIntentRequested(requestId, intent, params, requesterName) {
+            if (intent === "rln.gift.claim") root.onClaimIntent(requestId, params)
+        }
+    }
     function linksWord(n) { return n === 1 ? qsTr("1 membership link") : qsTr("%1 membership links").arg(n) }
     function shortAcct(a) { a = String(a || ""); return a.length > 14 ? a.slice(0, 6) + "…" + a.slice(-6) : a }
     function dayTime(ms) { return ms ? new Date(ms).toLocaleString(Qt.locale(), "d MMM, HH:mm") : "" }
@@ -208,7 +251,7 @@ Item {
     function copyToken(id) {
         callVia("tokenShare", [id], function (raw) {
             var r = parse(raw)
-            if (r && r.link) { root.copy(r.link); root.copiedToken = id; copiedTokenTimer.restart(); root.refreshTokens() }
+            if (r && r.link) { root.copy(root.claimIntentLink(r.link)); root.copiedToken = id; copiedTokenTimer.restart(); root.refreshTokens() }
         })
     }
     function useToken(id) {
@@ -300,7 +343,7 @@ Item {
     function claim() {
         root.receiveError = ""
         root.showClaimDetails = false
-        callVia("redeem", [linkArea.text], function (raw) {
+        callVia("redeem", [root.unwrapClaimLink(linkArea.text)], function (raw) {
             var r = root.parse(raw)
             if (r && r.error) root.receiveError = root.claimErrorText(r.error)
             statusSoon.restart()
@@ -807,7 +850,7 @@ Item {
                                         variant: LogosButton.Variant.Primary
                                         text: root.justCopied ? qsTr("Copied ✓") : qsTr("Copy link")
                                         font.pixelSize: root.fBody
-                                        onClicked: root.copy(root.made.link)
+                                        onClicked: root.copy(root.claimIntentLink(root.made.link))
                                     }
                                     LogosButton { text: qsTr("Done"); font.pixelSize: root.fBody; onClicked: root.made = null }
                                 }
