@@ -84,6 +84,12 @@ int main(int argc, char** argv) {
   b.win = &v;
   v.setResizeMode(QQuickView::SizeRootObjectToView);
   v.resize(1000, 1250);
+  // WIN_GEOM="x,y,w,h": place the window (for recordings on a real X display).
+  if (!qgetenv("WIN_GEOM").isEmpty()) {
+    const QStringList g = QString::fromLocal8Bit(qgetenv("WIN_GEOM")).split(',');
+    if (g.size() == 4) { v.setPosition(g[0].toInt(), g[1].toInt()); v.resize(g[2].toInt(), g[3].toInt()); }
+  }
+  if (!qgetenv("WIN_TITLE").isEmpty()) v.setTitle(QString::fromLocal8Bit(qgetenv("WIN_TITLE")));
   QObject::connect(v.engine(), &QQmlEngine::warnings, [](const QList<QQmlError>& w) { for (auto& e : w) fprintf(stderr, "QMLWARN %s\n", qPrintable(e.toString())); });
   v.setSource(QUrl::fromLocalFile(argv[1]));
   if (v.status() != QQuickView::Ready) { for (auto& e : v.errors()) fprintf(stderr, "ERR %s\n", qPrintable(e.toString())); return 1; }
@@ -95,13 +101,37 @@ int main(int argc, char** argv) {
   QObject::connect(t, &QTimer::timeout, [&]() {
     QImage img = v.grabWindow();
     img.save(QString("%1/%2.png").arg(out).arg(i, 2, 10, QChar('0')));
-    if (i >= steps.size()) { app.quit(); return; }
+    if (i >= steps.size()) {
+      // STAY=1: keep running after the steps (recordings); CMD_FILE: evaluate lines appended to it.
+      if (qgetenv("STAY") == "1") { t->stop(); return; }
+      app.quit(); return;
+    }
     QQmlExpression ex(QQmlEngine::contextForObject(v.rootObject()), v.rootObject(), steps[i]);
     ex.evaluate();
     if (ex.hasError()) fprintf(stderr, "STEPERR %s: %s\n", qPrintable(steps[i]), qPrintable(ex.error().toString()));
     i++;
   });
   t->start(2500);
+  const QString cmdFile = QString::fromLocal8Bit(qgetenv("CMD_FILE"));
+  qint64 cmdPos = 0;
+  if (!cmdFile.isEmpty()) {
+    auto* c = new QTimer(&app);
+    QObject::connect(c, &QTimer::timeout, [&, cmdFile]() {
+      QFile f(cmdFile);
+      if (!f.open(QIODevice::ReadOnly)) return;
+      if (f.size() < cmdPos) cmdPos = 0;
+      f.seek(cmdPos);
+      while (f.canReadLine()) {
+        const QString line = QString::fromUtf8(f.readLine()).trimmed();
+        cmdPos = f.pos();
+        if (line.isEmpty()) continue;
+        QQmlExpression ex(QQmlEngine::contextForObject(v.rootObject()), v.rootObject(), line);
+        const QVariant r = ex.evaluate();
+        fprintf(stderr, "CMD %s => %s%s\n", qPrintable(line), qPrintable(r.toString()), ex.hasError() ? qPrintable(" ERR " + ex.error().toString()) : "");
+      }
+    });
+    c->start(300);
+  }
   return app.exec();
 }
 #include "harness.moc"
