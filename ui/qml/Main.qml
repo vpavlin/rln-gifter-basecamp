@@ -55,7 +55,17 @@ Item {
     // ── core bridge
     readonly property string coreName: "rln_gifter_core"
     function _deliver(cb, raw) { if (cb) { try { cb(raw === undefined || raw === null ? "" : raw) } catch (e) { console.warn("gifter view: " + e) } } }
+    // With its module backend (Basecamp 0.4) the view reaches only that backend, which
+    // passes the call on; without one (the harness, an older host) it calls the core itself.
+    property int _callSerial: 0
+    property var _pending: ({})
     function callVia(method, args, cb) {
+        if (root.backend) {
+            var id = ++root._callSerial
+            root._pending[id] = cb
+            root.backend.callCore(id, method, JSON.stringify((args || []).map(function (a) { return String(a) })))
+            return
+        }
         if (typeof logos === "undefined" || logos === null || typeof logos.callModuleAsync !== "function") { Qt.callLater(function () { root._deliver(cb, "") }); return }
         try { logos.callModuleAsync(root.coreName, method, args || [], function (res) { root._deliver(cb, res) }, 30000) }
         catch (e) { Qt.callLater(function () { root._deliver(cb, "") }) }
@@ -155,19 +165,44 @@ Item {
             logos.respond(requestId, false, {}, "bad_request")
             return
         }
-        tabs.currentIndex = 1
-        linkArea.text = link
-        root.claim()
+        root.claimFrom(link)
         // A hand-off: the claim takes minutes and shows here, so the request is
         // answered once it has started rather than when it ends.
         logos.respond(requestId, true, { started: true }, "")
     }
+    function claimFrom(link) {
+        tabs.currentIndex = 1
+        linkArea.text = link
+        root.claim()
+    }
+    // Another app's screen asks through the QML path and lands in onIntentRequested.
+    // A basecamp:// link goes through intents_module, which delivers only to an app's
+    // backend: the backend answers it and leaves the gift link in pendingClaim.
     Connections {
         target: typeof logos !== "undefined" ? logos : null
         ignoreUnknownSignals: true
         function onIntentRequested(requestId, intent, params, requesterName) {
             if (intent === "rln.gift.claim") root.onClaimIntent(requestId, params)
         }
+    }
+    readonly property var backend: typeof logos !== "undefined" && logos && typeof logos.module === "function" ? logos.module("rln_gifter") : null
+    function takeBackendClaim() {
+        var link = root.backend ? String(root.backend.pendingClaim || "") : ""
+        if (!link) return
+        var serial = root.backend.claimSerial
+        root.claimFrom(link)
+        root.backend.takePendingClaim(serial)
+    }
+    Connections {
+        target: root.backend
+        ignoreUnknownSignals: true
+        function onPendingClaimChanged() { root.takeBackendClaim() }
+        function onCoreReplied(id, result) {
+            var cb = root._pending[id]
+            delete root._pending[id]
+            root._deliver(cb, result)
+        }
+        function onClaimSerialChanged() { root.takeBackendClaim() }
     }
     function linksWord(n) { return n === 1 ? qsTr("1 membership link") : qsTr("%1 membership links").arg(n) }
     function shortAcct(a) { a = String(a || ""); return a.length > 14 ? a.slice(0, 6) + "…" + a.slice(-6) : a }
@@ -1085,7 +1120,7 @@ Item {
                             horizontalAlignment: Text.AlignHCenter
                             text: root.alreadyMember
                                 ? qsTr("You could already send messages, so this gift wasn't used. Pass the link on to someone who needs it.")
-                                : qsTr("One last step: restart Basecamp. Chat and your other apps pick up the new membership when they start again. In Chat, start a new conversation with the person who sent the gift: chats from before the restart can only be read.")
+                                : qsTr("Chat and your other apps use it right away: go back and reply. If a message still doesn't go out, restart Basecamp.")
                         }
                         LogosButton {
                             Layout.alignment: Qt.AlignHCenter

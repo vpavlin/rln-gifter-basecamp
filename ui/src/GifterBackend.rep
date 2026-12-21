@@ -1,0 +1,18 @@
+#include <QString>
+
+// The Gifter view's backend. A basecamp://intent/rln.gift.claim link reaches the
+// app through intents_module, which delivers it here; the view reads the gift link
+// from pendingClaim, claims it, and takes it. The view's core calls pass through too.
+class GifterBackend
+{
+    PROP(QString pendingClaim READONLY)  // a gift link an intent brought, "" once the view took it
+    PROP(int claimSerial READONLY)       // counts deliveries, so the same link twice is seen twice
+
+    SLOT(void takePendingClaim(int serial))
+
+    // The view reaches only its backend, so its rln_gifter_core calls come through here:
+    // one of the core's methods, its string arguments as a JSON array. coreReplied
+    // answers each id once, with the core's result ("" when the call failed).
+    SLOT(void callCore(int id, QString method, QString argsJson))
+    SIGNAL(coreReplied(int id, QString result))
+}

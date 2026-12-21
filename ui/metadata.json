@@ -5,7 +5,10 @@
   "version": "0.1.0",
   "type": "ui_qml",
   "category": "system",
+  "interface": "universal",
   "description": "Give RLN memberships from your own Basecamp: make a gift link, send it in a private message, and the recipient's Basecamp claims a membership your wallet pays for. Also claims gifts sent to you.",
+  "main": "rln_gifter_plugin",
+  "backend": "module",
   "view": "qml/Main.qml",
   "dependencies": [
     "rln_gifter_core"
@@ -36,5 +39,17 @@
         }
       ]
     }
-  ]
+  ],
+  "interface_dependencies": [
+    {
+      "name": "intents",
+      "file": "contracts/intents.lidl",
+      "input": "logos-intents-module"
+    }
+  ],
+  "codegen": {
+    "rep": "src/GifterBackend.rep",
+    "backend_class": "GifterBackend",
+    "backend_header": "GifterBackend.h"
+  }
 }
