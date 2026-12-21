@@ -126774,18 +126774,18 @@
       },
       "locked": {
         "dir": "core",
-        "lastModified": 1797752520,
-        "narHash": "sha256-WSa0hZ7vIOcjWDy+jCwlCbk+OSeSNJKHE1g/voeYt/A=",
+        "lastModified": 1797791740,
+        "narHash": "sha256-Q/jSH0SeYDeZsEJlTUlFfahmMIENSBpCI7BSJAXD2Hg=",
         "owner": "vpavlin",
         "repo": "rln-gifter-basecamp",
-        "rev": "22278568cc4ec5ebc805d9aef2d718bc6683d322",
+        "rev": "50531b99cb7c314ecdb42b14af1351ac3389d5b5",
         "type": "github"
       },
       "original": {
         "dir": "core",
         "owner": "vpavlin",
         "repo": "rln-gifter-basecamp",
-        "rev": "22278568cc4ec5ebc805d9aef2d718bc6683d322",
+        "rev": "50531b99cb7c314ecdb42b14af1351ac3389d5b5",
         "type": "github"
       }
     },

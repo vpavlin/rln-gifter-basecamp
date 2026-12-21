@@ -1,14 +1,14 @@
 #include "GifterBackend.h"
 
 #include "logos_sdk.h"
-#include "logos_lp_client.h"
 
 #include <QDebug>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QPointer>
-#include <QSet>
+#include <QHash>
+#include <QStringList>
 #include <QRegularExpression>
 
 namespace {
@@ -30,44 +30,72 @@ GifterBackend::~GifterBackend() = default;
 
 bool GifterBackend::isCoreMethod(const QString& method)
 {
-    // Exactly what the view calls: the backend is no general route into the core.
-    static const QSet<QString> methods = {
-        QStringLiteral("status"), QStringLiteral("startServing"), QStringLiteral("setPaused"),
-        QStringLiteral("setPublicAddr"), QStringLiteral("createGift"), QStringLiteral("listGifts"),
-        QStringLiteral("revokeGift"), QStringLiteral("removeGift"), QStringLiteral("refreshWallet"),
-        QStringLiteral("redeem"), QStringLiteral("mintOpen"), QStringLiteral("buy"),
-        QStringLiteral("orderPay"), QStringLiteral("orderCancel"), QStringLiteral("lezAccounts"),
-        QStringLiteral("tokenList"), QStringLiteral("tokenExport"), QStringLiteral("tokenShare"),
-        QStringLiteral("tokenSwap"), QStringLiteral("tokenRefund"),
+    return coreArity(method) >= 0;
+}
+
+// Exactly what the view calls, with its argument count: the backend is no general route
+// into the core. -1 = not allowed.
+int GifterBackend::coreArity(const QString& method)
+{
+    static const QHash<QString, int> arity = {
+        {QStringLiteral("status"), 0}, {QStringLiteral("startServing"), 1}, {QStringLiteral("setPaused"), 1},
+        {QStringLiteral("setPublicAddr"), 1}, {QStringLiteral("createGift"), 3}, {QStringLiteral("listGifts"), 0},
+        {QStringLiteral("revokeGift"), 1}, {QStringLiteral("removeGift"), 1}, {QStringLiteral("refreshWallet"), 0},
+        {QStringLiteral("redeem"), 1}, {QStringLiteral("mintOpen"), 1}, {QStringLiteral("buy"), 3},
+        {QStringLiteral("orderPay"), 2}, {QStringLiteral("orderCancel"), 1}, {QStringLiteral("lezAccounts"), 0},
+        {QStringLiteral("tokenList"), 0}, {QStringLiteral("tokenExport"), 1}, {QStringLiteral("tokenShare"), 1},
+        {QStringLiteral("tokenSwap"), 1}, {QStringLiteral("tokenRefund"), 2},
     };
-    return methods.contains(method);
+    return arity.value(method, -1);
 }
 
 void GifterBackend::callCore(int id, QString method, QString argsJson)
 {
     const QJsonDocument doc = QJsonDocument::fromJson(argsJson.toUtf8());
-    nlohmann::json args = nlohmann::json::array();
-    bool ok = isCoreMethod(method) && (argsJson.isEmpty() || doc.isArray());
+    QStringList a;
+    bool ok = isContextReady() && isCoreMethod(method) && (argsJson.isEmpty() || doc.isArray());
     for (const QJsonValue& v : doc.array()) {
         if (!v.isString()) { ok = false; break; }
-        args.push_back(v.toString().toStdString());
+        a << v.toString();
     }
+    if (ok && a.size() != coreArity(method)) ok = false;
     if (!ok) {
         qWarning().noquote() << "rln_gifter: refused a core call to" << method.left(40);
         QMetaObject::invokeMethod(this, [this, id] { emit coreReplied(id, QString()); }, Qt::QueuedConnection);
         return;
     }
-    if (!m_core) m_core = std::make_unique<logos::LpClient>("rln_gifter_core", "rln_gifter_backend");
-    // The callback may come on another thread: the reply goes out on this one.
+    // The generated client for rln_gifter_core, a declared dependency of this app (its LIDL
+    // comes from the core flake input), so Basecamp grants this backend the calls.
     QPointer<GifterBackend> self(this);
-    m_core->invokeAsync(method.toStdString(), args, [self, id](nlohmann::json r) {
-        const QString result = r.is_string() ? QString::fromStdString(r.get<std::string>())
-                             : r.is_null()   ? QString()
-                                             : QString::fromStdString(r.dump());
+    auto done = [self, id, method](logos::AsyncResult<QString> r) {
         if (!self) return;
-        QMetaObject::invokeMethod(self, [self, id, result] { if (self) emit self->coreReplied(id, result); },
-                                  Qt::QueuedConnection);
-    }, kCoreCallMs);
+        if (!r.ok())
+            qWarning().noquote() << "rln_gifter: rln_gifter_core." << method << "failed:"
+                                 << QString::fromStdString(r.error.code + " " + r.error.message).left(160);
+        emit self->coreReplied(id, r.ok() ? r.value : QString());
+    };
+    auto& core = modules().rln_gifter_core;
+    const Timeout t(kCoreCallMs);
+    if (method == QLatin1String("status")) core.statusAsyncResult(done, t);
+    else if (method == QLatin1String("startServing")) core.startServingAsyncResult(a[0], done, t);
+    else if (method == QLatin1String("setPaused")) core.setPausedAsyncResult(a[0], done, t);
+    else if (method == QLatin1String("setPublicAddr")) core.setPublicAddrAsyncResult(a[0], done, t);
+    else if (method == QLatin1String("createGift")) core.createGiftAsyncResult(a[0], a[1], a[2], done, t);
+    else if (method == QLatin1String("listGifts")) core.listGiftsAsyncResult(done, t);
+    else if (method == QLatin1String("revokeGift")) core.revokeGiftAsyncResult(a[0], done, t);
+    else if (method == QLatin1String("removeGift")) core.removeGiftAsyncResult(a[0], done, t);
+    else if (method == QLatin1String("refreshWallet")) core.refreshWalletAsyncResult(done, t);
+    else if (method == QLatin1String("redeem")) core.redeemAsyncResult(a[0], done, t);
+    else if (method == QLatin1String("mintOpen")) core.mintOpenAsyncResult(a[0], done, t);
+    else if (method == QLatin1String("buy")) core.buyAsyncResult(a[0], a[1], a[2], done, t);
+    else if (method == QLatin1String("orderPay")) core.orderPayAsyncResult(a[0], a[1], done, t);
+    else if (method == QLatin1String("orderCancel")) core.orderCancelAsyncResult(a[0], done, t);
+    else if (method == QLatin1String("lezAccounts")) core.lezAccountsAsyncResult(done, t);
+    else if (method == QLatin1String("tokenList")) core.tokenListAsyncResult(done, t);
+    else if (method == QLatin1String("tokenExport")) core.tokenExportAsyncResult(a[0], done, t);
+    else if (method == QLatin1String("tokenShare")) core.tokenShareAsyncResult(a[0], done, t);
+    else if (method == QLatin1String("tokenSwap")) core.tokenSwapAsyncResult(a[0], done, t);
+    else if (method == QLatin1String("tokenRefund")) core.tokenRefundAsyncResult(a[0], a[1], done, t);
 }
 
 QString GifterBackend::giftLinkOf(const QString& paramsJson)

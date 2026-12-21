@@ -5,8 +5,6 @@
 
 #include <memory>
 
-namespace logos { class LpClient; }
-
 // Runs as the core module rln_gifter_backend ("backend": "module"). Two jobs:
 // intents_module delivers rln.gift.claim to an app's backend, never to its screen,
 // so a link can reach the Gifter only through here; and a view with a module
@@ -30,9 +28,10 @@ public:
 
     // Whether the view may call this rln_gifter_core method through callCore.
     static bool isCoreMethod(const QString& method);
+    // Its argument count, or -1 when the view may not call it.
+    static int coreArity(const QString& method);
 
 private:
     void answer(const QString& dispatch, bool ok, const QString& error);
 
-    std::unique_ptr<logos::LpClient> m_core;
 };
